@@ -134,12 +134,16 @@ class HomeworkController extends Controller
         ], 200);
     }
 
-    public function getHomeworkByStudent(int $studentId): JsonResponse
+    public function getHomeworkByStudent(Request $request, int $studentId): JsonResponse
     {
         $student = Student::find($studentId);
 
         if (! $student) {
             return response()->json(['message' => 'Student not found'], 404);
+        }
+
+        if (! $this->canViewStudent($request, $student)) {
+            return response()->json(['message' => "Not authorized to view this student's homework"], 403);
         }
 
         $homeworks = Homework::where('class_id', $student->classId)
@@ -151,5 +155,16 @@ class HomeworkController extends Controller
             'message' => 'Homework retrieved successfully',
             'homeworks' => $homeworks,
         ], 200);
+    }
+
+    private function canViewStudent(Request $request, Student $student): bool
+    {
+        if ($request->user()?->role !== 'student') {
+            return true;
+        }
+
+        $own = Student::where('user_id', $request->user()->id)->first();
+
+        return $own !== null && $own->id === $student->id;
     }
 }

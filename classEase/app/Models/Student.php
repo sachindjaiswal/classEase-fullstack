@@ -29,6 +29,7 @@ class Student extends Model
 
     protected $hidden = [
         'user_id',
+        'password',
         'created_at',
         'updated_at',
         'deleted_at',

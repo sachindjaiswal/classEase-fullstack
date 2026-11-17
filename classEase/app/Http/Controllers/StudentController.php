@@ -61,12 +61,16 @@ class StudentController extends Controller
     }
 
     // get Student
-    public function getStudent(int $id): JsonResponse
+    public function getStudent(Request $request, int $id): JsonResponse
     {
         $student = Student::with('class')->find($id);
 
         if (! $student) {
             return response()->json(['message' => 'Student not found'], 404);
+        }
+
+        if (! $this->canViewStudent($request, $student)) {
+            return response()->json(['message' => "Not authorized to view this student's profile"], 403);
         }
 
         return response()->json([
@@ -108,7 +112,7 @@ class StudentController extends Controller
         return response()->json($students);
     }
 
-    public function getStudentSubjects(int $id): JsonResponse
+    public function getStudentSubjects(Request $request, int $id): JsonResponse
     {
         $student = Student::find($id);
 
@@ -116,6 +120,10 @@ class StudentController extends Controller
             return response()->json([
                 'message' => 'Student not found',
             ], 404);
+        }
+
+        if (! $this->canViewStudent($request, $student)) {
+            return response()->json(['message' => "Not authorized to view this student's subjects"], 403);
         }
 
         $subjects = Subject::where('classId', $student->classId)
@@ -221,5 +229,16 @@ class StudentController extends Controller
         return response()->json([
             'message' => 'Student deleted successfully',
         ]);
+    }
+
+    private function canViewStudent(Request $request, Student $student): bool
+    {
+        if ($request->user()?->role !== 'student') {
+            return true;
+        }
+
+        $own = Student::where('user_id', $request->user()->id)->first();
+
+        return $own !== null && $own->id === $student->id;
     }
 }

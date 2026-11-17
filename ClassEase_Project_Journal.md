@@ -1152,4 +1152,517 @@ docker compose exec app php artisan migrate:fresh --seed
 
 ---
 
+## Phase 1 Technical Audit Addendum (2026-11-16)
+
+Full read-only reconnaissance of the repository was performed. Nothing was modified, no
+migrations/seeders were run, and no tests were executed. Key conclusions:
+
+- **Architecture (verified):** standalone React 18 SPA (`client/`) ↔ Laravel 13 API
+  (`classEase/`, framework v13.23.0 per composer.lock) over Sanctum bearer tokens,
+  multi-tenant via `TenantContext` + `TenantScope` + `resolve-tenant` middleware.
+- **All 13 feature modules are code-complete** but none were runtime-verified in this audit.
+- **Top risks found (code-level, preliminary):**
+  1. `Student` model `$hidden` omits `password`/`classId` — the password hash and internal
+     ids can appear in JSON responses (frontend `types/index.ts` even claims they are hidden).
+  2. Students can read other students' profile (`GET /student/{id}`), subjects and scores
+     (`GET /scores/student/{id}`) — no own-record guard on those endpoints.
+  3. Teachers can write scores for any class/subject in the tenant (no ownership check,
+     unlike attendance/homework).
+  4. Email uniqueness exists only in validation (DB unique indexes dropped in
+     `2026_09_07_000003`), so duplicate emails are possible on race conditions.
+  5. Hard deletes cascade widely: deleting a class destroys its students, attendance,
+     scores, homework, timetable; force-deleting a teacher cascades their homework.
+  6. `/login` has no rate limiting; Sanctum tokens never expire.
+  7. docker-compose commits live credentials in plaintext; `classEase.zip` (~104 MB) is
+     tracked in git.
+- **Tests:** Pest 4, 7 feature suites (1,336 lines) + unit stubs, in-memory SQLite with
+  `RefreshDatabase` — safe to run. Command: `composer test` (from `classEase/`).
+- **Next recommended task:** runtime verification (Phase 2) — boot the stack, exercise the
+  authentication flow and one write-path per role, then fix the `$hidden` exposure and add
+  own-record guards as the first code changes.
+
+---
+
 *This journal is maintained as a living document and updated daily with development progress.*
+
+---
+
+## Phase 2A — Automated Backend Testing
+
+**Date/Time:** 2026-11-16, 12:33 IST
+**Mode:** Testing-only baseline. No source code, tests, or dependencies were modified. No migrations, seeders, or resets were run against MySQL.
+
+### Environment (verified before execution)
+
+- Container `classease-local-app` Up (healthy), PHP 8.3.36 CLI, Laravel Framework 13.23.0.
+- `/var/www/html` accessible; composer autoload OK; `vendor/bin/pest` and `vendor/bin/phpunit` present; `tests/Pest.php`, `tests/TestCase.php`, `phpunit.xml` all present.
+- **Database isolation verified** (phpunit.xml): `DB_CONNECTION=sqlite`, `DB_DATABASE=:memory:`, `CACHE_STORE=array`, `SESSION_DRIVER=array`, `QUEUE_CONNECTION=sync`, `MAIL_MAILER=array`, `APP_ENV=testing`. Tests cannot touch the running MySQL instance.
+
+### Commands executed
+
+- `docker exec classease-local-app php artisan test` (isolated test run — `composer test` deliberately not used to keep Pint/PHPStan out).
+- Exit code 2. Duration 10.67s.
+
+### Results
+
+| Suite | Tests | Passed | Failed | Notes |
+|---|---|---|---|---|
+| Tests\Unit\ExampleTest | 1 | 1 | 0 | |
+| Tests\Feature\ExampleTest | 2 | 2 | 0 | login validation + /up health |
+| Tests\Feature\LeaderboardTest | 2 | 2 | 0 | |
+| Tests\Feature\LoginAccountTest | 9 | 7 | 2 | |
+| Tests\Feature\AttendanceCorrectionTest | 10 | 0 | 10 | all fail at fixture stage |
+| Tests\Feature\DashboardFeedTest | 2 | 0 | 2 | fail at fixture stage |
+| Tests\Feature\TeacherWorkflowTest | 4 | 0 | 4 | fail at fixture stage |
+| Tests\Feature\TenancyTest | 20 | 16 | 4 | |
+| **Total** | **50** | **28** | **22** | 97 assertions, 0 skipped |
+
+### Failure analysis — single root cause
+
+**All 22 failures trace to one autoloader/classmap failure**, not to logic defects:
+
+- Error message (18 direct occurrences): `include(/var/www/html/vendor/composer/../../app/Models/Teacher.php): Failed to open stream: No such file or directory`
+- Verified on disk: the actual file is `app/Models/teacher.php` (lowercase t; matches git HEAD `a70ca9b`, unchanged since commit 32e8674).
+- Verified in container: `vendor/composer/autoload_classmap.php:40` maps `App\Models\Teacher` → `$baseDir.'/app/Models/Teacher.php'` (capital T), which does not exist on the case-sensitive Linux filesystem. Contrast: `Student` → `Student.php` and `classes` → `classes.php` both match their on-disk filenames and their tests pass.
+- The optimized classmap (stored in the container's `php-vendor` named volume) is out of sync with the on-disk filename — stale relative to the current source tree.
+- Underlying latent defect: `app/Models/teacher.php` also violates PSR-4 (class `Teacher` expects `Teacher.php`), so even a non-optimized PSR-4 autoloader would fail on Linux. On a case-insensitive host (Windows/macOS) both paths happen to resolve — this is why the bug only appears in the Linux container.
+
+Breakdown of the 22:
+1. **18 direct include ErrorExceptions** — AttendanceCorrectionTest (10, first at tests/Feature/AttendanceCorrectionTest.php:18 `Teacher::create`), TeacherWorkflowTest (4, at :16 `Teacher::create`), DashboardFeedTest (2, at :25 `Teacher::create`), TenancyTest (2, at :49 `Teacher::create` in `tenancyTeacherFor`).
+2. **4 HTTP 500s from the same missing class inside requests**:
+   - LoginAccountTest:71 & :252 — `POST /api/teachers` expected 201, got 500 (TeacherController loads Teacher).
+   - TenancyTest:84 — `GET /api/classes` expected 200, got 500 (ClassesController.php:17 `classes::with('teacher')`).
+   - TenancyTest:302 — `DELETE /api/platform/users/{id}` expected 200, got 500 (TenantController purges `$user->teacher()` relation).
+
+**Classification:** test setup / environment (stale case-mismatched classmap in the container's vendor volume) compounded by an application-code PSR-4 filename violation. NOT a logic defect — do not assume the affected modules are broken; their behavior was simply never exercised.
+
+**Fix direction (deferred, not applied):** rename `teacher.php` → `Teacher.php` (aligns with PSR-4 and git-rename) and regenerate the container autoloader (`composer dump-autoload` in the app container), then re-run the suite. Also audit `classes.php` (same non-PSR-4 naming, currently working only via classmap).
+
+### Coverage assessment (evidence-based, from suite names + pass/fail)
+
+- **Covered & green:** Authentication (partially — login validation, register guards, student login sync), Multi-tenancy (16/20 passing: cross-tenant isolation, tenant stamping, platform-admin routes, admin-protection rules), Leaderboard, health endpoint.
+- **Named suites exist but currently blocked by the Teacher fixture failure:** Attendance appeals, Teacher workflow (me/announcement/score/timetable), Dashboard feed.
+- **Partially covered via LoginAccountTest (passing):** Students (login-account lifecycle: create, update password, edit email, email collision, delete, email reuse).
+- **No dedicated suites at all:** Students CRUD (beyond login sync), Teachers CRUD, Classes CRUD, Subjects, Attendance marking, Homework, Scores, Announcements, Timetable, Concerns, Analytics/Comparison endpoints.
+- No coverage percentages are asserted — only suite counts above.
+
+### Risks discovered
+
+- Baseline is **red**: 44% of the suite fails on environment, masking any real signal.
+- The CI script `composer test` runs Pint + PHPStan + tests — currently unusable as a gate until the classmap/PSR-4 issue is resolved.
+- Testing infra itself is otherwise sound (isolated in-memory SQLite; safe, repeatable).
+
+### Recommended next action
+
+Fix the single root cause first (rename `teacher.php` → `Teacher.php` + `composer dump-autoload` in the container), re-run `php artisan test`, and only then evaluate the 4 remaining real failures (if any) as candidate application defects.
+
+---
+
+## Phase 2B — Teacher Model Autoload Fix and Test Re-run
+
+**Date/Time:** 2026-11-16, 12:39 IST
+**Scope:** Fix the autoloading root cause identified in Phase 2A and re-establish the backend test baseline. No business logic, controllers, model internals, migrations, or tests were changed.
+
+### Original mismatch
+
+- Git-tracked file: `app/Models/teacher.php` (lowercase, since commit 32e8674; HEAD `a70ca9b`), declaring `namespace App\Models; class Teacher extends Model` at line 11.
+- Composer classmap (`vendor/composer/autoload_classmap.php:40`) pointed `App\Models\Teacher` → `app/Models/Teacher.php`, which did not exist on the case-sensitive Linux filesystem.
+- No `Teacher.php` existed beforehand; both-files/neither-file conflict conditions did not occur.
+
+### Fix applied
+
+1. **Rename (two-step to force case registration):** `mv teacher.php teacher_tmp_rename.php && mv teacher_tmp_rename.php Teacher.php` — then `git mv` attempted to register the case-only change (git records it as delete `teacher.php` + add `Teacher.php`, pairing as a rename on commit).
+2. **Content integrity proof:** `git hash-object` of new `Teacher.php` and of `HEAD:classEase/app/Models/teacher.php` are identical (`451adccca4945328e9147bae1dafe425fd985f21`) — contents byte-for-byte unchanged.
+3. **Autoload regeneration:** `docker exec classease-local-app composer dump-autoload` (no install/update) — "Generated optimized autoload files containing 8170 classes".
+4. **Verified:** classmap line 40 now resolves to the existing `/app/Models/Teacher.php`; `php -r ReflectionClass` loads `App\Models\Teacher` from `/var/www/html/app/Models/Teacher.php`.
+
+### Test environment (re-verified before run)
+
+`phpunit.xml`: `DB_CONNECTION=sqlite`, `DB_DATABASE=:memory:`, `CACHE_STORE=array`, `SESSION_DRIVER=array`, `QUEUE_CONNECTION=sync`. Isolation unchanged; MySQL untouched.
+
+### Test results
+
+Command: `docker exec classease-local-app php artisan test` — **exit 0**.
+
+| Suite | Tests | Passed | Failed |
+|---|---|---|---|
+| Tests\Unit\ExampleTest | 1 | 1 | 0 |
+| Tests\Feature\AttendanceCorrectionTest | 10 | 10 | 0 |
+| Tests\Feature\DashboardFeedTest | 2 | 2 | 0 |
+| Tests\Feature\ExampleTest | 2 | 2 | 0 |
+| Tests\Feature\LeaderboardTest | 2 | 2 | 0 |
+| Tests\Feature\LoginAccountTest | 9 | 9 | 0 |
+| Tests\Feature\TeacherWorkflowTest | 4 | 4 | 0 |
+| Tests\Feature\TenancyTest | 20 | 20 | 0 |
+| **Total** | **50** | **50** | **0** |
+
+**177 assertions, 10.64s, 0 skipped, 0 errors.**
+
+### Remaining failures
+
+None. **Backend test baseline is GREEN.** All 22 Phase 2A failures disappeared with the autoload fix, confirming they were environment/setup issues, not application logic defects. This also retroactively validates the modules previously blocked from testing: attendance appeals, teacher workflow (profile/announcement/score/timetable), dashboard feed, tenant class listing, platform user deletion.
+
+### Files modified
+
+- `classEase/app/Models/teacher.php` → `classEase/app/Models/Teacher.php` (rename only; content unchanged). Not yet committed — left in the working tree alongside the user's pre-existing changes.
+- Container `php-vendor` volume: regenerated `vendor/composer/autoload_*.php` (runtime artifact, not in git).
+
+### Risks and next phase
+
+- **Same latent defect still exists for `App\Models\classes`:** `app/Models/classes.php` violates PSR-4 (`classes` expects `Classes.php`); it currently works only because the classmap records its actual filename. Recommend the same rename in a later phase.
+- The journal, blackbook deletions, and the rename are all uncommitted; a commit checkpoint is advised once the user approves.
+- Now that the baseline is green, the next phase can safely return to the Phase 1 risk list — priority items: `Student::$hidden` password exposure, missing student own-record guards, missing teacher score-ownership checks, auth rate limiting/token expiry — each behind new Pest tests.
+
+---
+
+## Phase 2C — Classes Model PSR-4 Verification
+
+**Date/Time:** 2026-11-16, 12:47 IST
+**Outcome:** **NO rename performed.** The Phase 2B recommendation to rename `classes.php` was re-investigated and found to be based on an incorrect premise — the `Classes` model is not a filename/classname mismatch case like `Teacher` was. Read-only audit; test suite re-run for stability; zero application changes.
+
+### Git status before / after
+
+Before and after are identical: HEAD `a70ca9b`, with only the pre-existing user changes (deleted blackbook binaries, modified journal) plus the Phase 2B rename (`teacher.php` deleted, `Teacher.php` untracked). Nothing new was modified or added in this phase. Nothing committed.
+
+### Verification findings (why the rename was withheld)
+
+- `app/Models/classes.php` exists; `Classes.php` does not exist — single-file state, no conflict.
+- Declared class (line 10): **`class classes extends Model`** — lowercase class name. The task's rename precondition ("declares `class Classes`") is **not met**.
+- Composer classmap (`autoload_classmap.php:44`): `App\Models\classes` → `app/Models/classes.php` — filename and declared class name are **mutually consistent**; every code reference uses the literal lowercase `App\Models\classes`, so the classmap resolves correctly and nothing is broken at runtime.
+- Renaming only the file would (a) desync filename from the declared class name, (b) still not be PSR-4-correct (PSR-4 requires class `Classes` in `Classes.php` — the real convention violation is the lowercase **class name**, which cannot change without modifying model contents, prohibited by rule 4), and (c) risk breaking the exact-case classmap key lookups. Correcting this properly means renaming the class + file + auditing all `use App\Models\classes` imports — a deliberate refactor for a later phase, not a casing fix.
+
+### Full model PSR-4 audit (Step 4, read-only)
+
+Consistent (filename matches declared class): `Announcement`, `Attendance`, `AttendanceCorrection`, `Concern`, `Homework`, `Score`, `Student`, `Subject`, `Teacher` (post-2B), `Tenant`, `Timetable`, `User`; `Concerns/BelongsToTenant` (trait), `Scopes/TenantScope`.
+Only deviation: `classes.php` → `class classes` (internally consistent, convention-violating).
+
+### Test isolation & results
+
+`phpunit.xml` re-verified: sqlite / :memory: / array cache+session / sync queue. Suite re-run: `docker exec classease-local-app php artisan test` — **50 passed, 0 failed, 0 skipped, 177 assertions, 10.96s, exit 0**. Baseline remains **GREEN** with no changes, confirming 2B stability.
+
+### Files changed
+
+None (this phase). Model contents, tests, migrations, config, dependencies all untouched.
+
+### Recommended next action
+
+- Optional later refactor (explicitly out of scope here): rename class `classes` → `Classes` together with the file and update all imports/references, behind the existing green suite as a safety net.
+- Proceed to the actual defect backlog from Phase 1: `Student::$hidden` password exposure, missing student own-record guards on `/student/{id}`-family endpoints, missing teacher ownership checks on score writes, auth rate limiting + Sanctum token expiry — each behind new Pest tests first.
+
+---
+
+## Phase 3A — Student Password Serialization Security Fix ⚠️ HALTED: TEST-ISOLATION INCIDENT
+
+**Date/Time:** 2026-11-16, 12:59 IST
+**Status:** Test file created and vulnerability re-verified at code level. The application fix was **NOT applied**. Verification runs are blocked by a **critical test-isolation incident** discovered during the pre-fix test run; execution stopped per phase rules.
+
+### 🚨 INCIDENT (discovered 12:59 IST, must be resolved before any further test runs)
+
+**Every backend test run executed since Phase 2A ran against the LIVE MySQL database, not SQLite.**
+
+Evidence chain (all verified):
+1. `docker-compose.yml` injects `DB_CONNECTION=mysql`, `DB_HOST=mysql` etc. into the app container environment.
+2. `phpunit.xml` declares `<env name="DB_CONNECTION" value="sqlite"/>` **without `force="true"`** — PHPUnit does not override variables that already exist in the real environment, so the container's `mysql` value wins (verified via `getenv()` inside the container).
+3. `RefreshDatabase` therefore ran `migrate:fresh` (drops ALL tables) against `classease` on every one of the four test invocations (Phases 2A, 2B, 2C, 3A pre-fix).
+4. Live DB post-incident (read-only): 22 tables, all migrated, **every domain table empty**. The pre-Phase-2A development data is not recoverable from the test side; restoration requires a decision to re-seed (`php artisan migrate:fresh --seed`) or restore from backup if one exists.
+
+The Phase 2A–2C "verified isolation" claims were based on reading `phpunit.xml` alone and were **wrong** — the runtime environment was not checked. All subsequent phases must verify isolation by observing the actual test connection, not the config file. My sincere apologies for the destructive consequence; full transparency recorded here.
+
+### Original vulnerability (re-verified this phase)
+
+- `app/Models/Student.php:30-35` — `$hidden` = user_id, created_at, updated_at, deleted_at; **`password` missing**.
+- Affected full-model serialization paths (all in `StudentController`): `POST /api/students` (:55 response), `GET /api/student/{id}` (:66), `GET /api/student/me` (:80), `GET /api/student/class/{id}` roster collection (:106), `PUT /api/student/{id}` (update response). All other controllers (scores, leaderboard, concerns, corrections, comparison, announcements, homework) load students via column selects or use them only as data — safe. Comparison `gaps`/`progress` and homework-by-student return computed arrays only.
+
+### Tests added (pre-fix)
+
+- New file `tests/Feature/StudentSerializationTest.php` (4 tests): model `toArray()` lacks `password`; `GET /student/{id}` response lacks it; roster response lacks it; `POST /students` response lacks it — each also asserting expected fields (firstName/surname/email/contact/class) remain present.
+- Pre-fix result (against MySQL, incident run): 4 failed — 3 aborted by the QueryException below; 1 legitimate detection (`POST /students` payload contains `password` → "Expecting […] not to have key 'password'"). The vulnerability is thereby confirmed by an actual failing assertion, independent of the DB incident.
+- Known fixture bug fixed post-run (unvalidated until isolation is repaired): direct `Student::create` requires a linked `user` (the real schema has `students.user_id` NOT NULL); helper now creates a `User` via factory first.
+
+### Application fix
+
+**NOT applied** (pending incident resolution). Planned minimal change: add `'password'` to `Student::$hidden`, preserving all existing hidden fields.
+
+### Required remediation before Phase 3A can resume
+
+1. Make the test DB binding un-overridable: add `force="true"` to the `DB_*`/`CACHE_STORE`/`SESSION_DRIVER`/`QUEUE_CONNECTION` `<env>` entries in `phpunit.xml` (needs approval — it is a test-config change).
+2. Verify isolation by evidence: run one focused test and confirm the reported connection is `sqlite`/`:memory:`; optionally verify the MySQL table count is unchanged before/after.
+3. Decide and perform dev-data restoration (re-seed or backup restore) — user decision, since original data is unrecoverable.
+4. Then: run pre-fix expectation is moot (fix may proceed directly), apply the `$hidden` fix, run focused + full suite, confirm green.
+
+---
+
+## Phase 3A-R — Database Incident Recovery Investigation
+
+**Date/Time:** 2026-11-16, 13:18 IST · **Mode:** READ-ONLY forensics. No tests, migrations, seeders, or SQL writes executed; no containers/volumes touched; nothing committed.
+
+### Environment identified
+
+- Container `classease-local-mysql` (mysql:8.0), running since 2026-11-16T05:07:48Z.
+- Data volume: **`classease-fullstack_mysql-data`** (created 2026-09-10T20:21:08+05:30) → `/var/lib/mysql`. Bind-mount `docker/mysql/init.sql` (75 B, charset statement only — no data).
+- Legacy orphan volume discovered: **`classease_classease_mysql_data`** (created 2026-09-04T20:43:45+05:30, last write 2026-09-10T14:44) from the previous compose project `classease`; referenced by **no** container.
+
+### Backups searched and found
+
+- Project tree, home directory, `/tmp`: **no `.sql` / `.sql.gz` / dumps / backup scripts / cron jobs**. Only `docker/mysql/init.sql` (no data). → No backup predates or postdates the incident. Category A: not available.
+
+### Binary logs (read-only SQL + value-free binary string scan; no `mysqlbinlog` binary exists in the image)
+
+- `log_bin=ON`, `binlog_format=ROW`, `binlog_expire_logs_seconds=2592000` (30 days).
+- Current volume: `binlog.000049`–`000062` (index starts at 049 → files 001–048 purged at the ~Oct 17 expiry cutoff).
+- **049–061 (Oct 24 → Nov 16 05:07Z): all ≤1.4 KB and contain zero data/DDL events** — no table names, no insert/update/delete/DDL markers. Effectively empty.
+- **`binlog.000062` (189 KB, active): contains exclusively the 4 incident-era test runs** — 88 `CREATE TABLE` (= 22 tables × 4 runs), 368 FK-drop `ALTER TABLE`, 4 `DROP TABLE`, plus test-data DELETE/UPDATE events. Nothing else.
+- Conclusion: **no available binlog contains any pre-incident user data.** The lost data's write window (≈ Sep 10 – Oct 17, the heavy development period per git history) falls inside purged binlogs 001–048. Point-in-time recovery: **not possible** (Category B eliminated).
+
+### Current database state (SHOW/SELECT only)
+
+- `classease`: 22 tables, all migrations applied (`migrations` = 25 rows, latest `2026_10_08_000005_backfill_tenant_id_to_default_tenant`). All domain tables **empty** (row counts are InnoDB estimates). Schema is intact and current; only data is lost.
+
+### Legacy volume forensics (Category C lead)
+
+`classease_classease_mysql_data` is a **frozen MySQL datadir, last written 2026-09-10 14:44 IST**, containing database `classEase` (14 `.ibd` tables: cache, classes, students, users, teachers, subjects, jobs, sessions, etc. — the **pre-tenancy Sept-4 schema**, i.e., a different schema era from today's 25-migration state) plus `binlog.000001` (2.9 MB, Sep 4) and `binlog.000004` (27 KB).
+- If it holds rows, they are **September-era development data only** — NOT the data lost today.
+- Inspection requires copying the datadir and booting a disposable mysqld against the copy (never the original). **Requires explicit user approval** — not performed.
+
+### Feasibility classification
+
+- **A (verified backup):** none exists — ruled out.
+- **B (backup + binlogs):** ruled out — no base backup, and no surviving binlog covers any pre-incident period.
+- **C (forensic residual):** the legacy Sep-10 volume may still contain early development data — the only viable forensic lead; needs approval to inspect.
+- **D (today's lost data): CONFIRMED — no viable recovery source.** It cannot be reconstructed from any on-host artifact; only the user's own memory of the dev records (or external backups not present on this machine) could help.
+
+### Risks & limitations
+
+- Information-schema row counts are InnoDB estimates (± a row).
+- `mysqldump` IS available in the mysql image — proper backups are cheap going forward.
+- **The isolation breach is still open:** any `php artisan test` in the container will `migrate:fresh` the live DB again. Fix `phpunit.xml` (`force="true"` on DB/session/cache/queue env) **before** re-seeding, or the reseeded data gets wiped by the next test run.
+
+### Recommended next steps (in order)
+
+1. Approve and apply the phpunit.xml `force="true"` isolation fix (Phase 3A-resume precondition).
+2. Verify isolation empirically (one focused run, confirm `sqlite`/`:memory:`).
+3. Decide dev-data restoration: `php artisan migrate:fresh --seed` (ClassEaseTestDataSeeder) or manual fixture entry — original pre-incident data is unrecoverable from this host.
+4. Optional (approval-gated): copy `classease_classease_mysql_data` out and inspect with a disposable mysqld to salvage any September-era records.
+5. Adopt a backup habit: nightly `docker exec classease-local-mysql mysqldump -u classease classease > backup.sql`.
+
+---
+
+## Phase 3A-I — PHPUnit Database Isolation Repair
+
+**Date/Time:** 2026-11-16, 14:16 IST
+**Scope:** Permanent fix for the test-isolation breach. No tests, migrations, seeders, MySQL connections for testing, or DB writes executed. Per user direction: recovery closed (freshly cloned project, no valuable data lost); legacy volume untouched.
+
+### Root cause of the isolation failure (fully mapped)
+
+- `docker-compose.yml` injects production-like env into the app container: `DB_CONNECTION=mysql`, `DB_DATABASE=classease`, `CACHE_STORE=redis`, `SESSION_DRIVER=redis`, `QUEUE_CONNECTION=redis`, `MAIL_MAILER=log`, `APP_ENV=local`.
+- phpunit.xml declared the testing values **without `force="true"`** — PHPUnit only sets variables that do not already exist, so the container's values won and every test run (2A–3A) ran `RefreshDatabase::migrate:fresh` against the live MySQL database. The breach covered cache/session/queue/mail env too, not just DB.
+- Confirmed empirically (14:04 IST diagnostic): with the container's real env and no forcing, `env()` resolves `DB_CONNECTION=mysql`.
+
+### Exact phpunit.xml changes
+
+Every `<env>` entry now carries `force="true"` with an explanatory comment block: APP_ENV, APP_MAINTENANCE_DRIVER, BCRYPT_ROUNDS, BROADCAST_CONNECTION, CACHE_STORE, DB_CONNECTION (=sqlite), DB_DATABASE (=:memory:), DB_URL (=empty), MAIL_MAILER, QUEUE_CONNECTION (=sync), SESSION_DRIVER (=array), PULSE/TELESCOPE/NIGHTWATCH. docker-compose.yml was deliberately NOT modified (test-side fix only). No env vars were removed.
+
+### Safety guard (tests/TestCase.php) — two fail-closed layers
+
+1. **`setUp()` override, layer 1 (pre-boot, pre-RefreshDatabase):** verifies raw env before the application boots or any trait runs — `DB_CONNECTION === 'sqlite'`, `DB_DATABASE === ':memory:'`, `DB_URL` empty/falsy — otherwise throws `RuntimeException` with a clear remediation message. Executes before `parent::setUp()` (which is where app boot + `setUpTraits` + `RefreshDatabase` live), so no migration can start first.
+2. **`refreshDatabase()` override, layer 2 (migration choke point):** after boot but *before* `parent::refreshDatabase()` performs `migrate:fresh`, verifies `config('database.default') === 'sqlite'`, its `.database === ':memory:'`, and `.url` falsy — rejecting MySQL/Postgres/file-based SQLite/DB-URL overrides even if env somehow passes layer 1.
+
+Pest's `beforeEach` was explicitly NOT used (it runs after RefreshDatabase — too late, per the phase rules). Limitation: `tests/Unit/*` extend plain PHPUnit (no DB use) and are not covered by the base-class guard — acceptable, documented.
+
+### Runtime isolation evidence (no tests/migrations run)
+
+Controlled `docker exec -i ... php` diagnostic replicating PHPUnit's force behavior exactly (putenv + `$_ENV` + `$_SERVER` + `$GLOBALS` before boot — note: `putenv` alone is invisible to Laravel's `env()`, which reads `$_ENV`/`$_SERVER`):
+- `database.default=sqlite`, `connections.sqlite.database=:memory:`, `cache.default=array`, `session.driver=array`, `queue.default=sync`.
+- Live PDO: driver `sqlite`; `sqlite_master` table count = 0 (empty in-memory, before any migration); `mysql_connected=NO`.
+- Transparency: a first diagnostic attempt used putenv-only forcing, resolved mysql config and briefly opened a MySQL PDO before failing on an incompatible PRAGMA statement — read-only, no statements executed against MySQL, no writes. Superseded by the corrected run above, which never touched MySQL.
+
+### Guard verification (real guard code executed via reflection, no app boot, no DB)
+
+- Safe env → PASS.
+- Simulated `DB_CONNECTION=mysql` → REJECTED (fail-closed).
+- Simulated file-based SQLite (`/tmp/leak.sqlite`) → REJECTED.
+- Simulated `DB_URL` override → REJECTED.
+
+### Files modified this phase
+
+- `classEase/phpunit.xml` (force="true" on all entries + comment)
+- `classEase/tests/TestCase.php` (two-layer isolation guard)
+- `ClassEase_Project_Journal.md` (this section)
+
+Preserved untouched: Phase 2B rename (`teacher.php`→`Teacher.php`), Phase 3A `StudentSerializationTest.php`, all journal content, user's blackbook deletions. Nothing staged or committed.
+
+### Explicit confirmations
+
+- No `php artisan test` / pest / phpunit runs. No migrations, seeders, resets. No SQL writes. No docker-compose changes. No legacy-volume access. No app business logic touched.
+
+### Recommended next action
+
+Resume **Phase 3A** proper: the isolation prerequisites are now met, so apply the one-line `Student::$hidden` fix (add `'password'`), run the focused serialization tests + full suite (expect: 50 prior tests green; 4 new serialization tests green post-fix; the new guard active on every run), and update the journal. Then Phase 3B (student own-record authorization guards).
+
+---
+
+## Phase 3A-Resume — Student Password Serialization Fix
+
+**Date/Time:** 2026-11-16, 14:23 IST
+**Status:** COMPLETE — vulnerability fixed, suite green (54/54), isolation verified live.
+
+### Original vulnerability
+
+`app/Models/Student.php:30-35` — `$hidden` omitted `password`; the hash appeared in every full Student serialization (5 `StudentController` paths: `POST /students`, `GET /student/{id}`, `GET /student/me`, `GET /student/class/{id}` roster, `PUT /student/{id}`).
+
+### Pre-fix regression results (guard active, fixtures healthy)
+
+`php artisan test tests/Feature/StudentSerializationTest.php` — **4 tests, 0 passed, 4 failed, 9 assertions, 9.44s**. Every failure was the legitimate detection (`Expecting […] not to have key 'password'` at lines 52/71/95/119). No fixture, relationship, or connection errors — the isolation guard executed and passed, and the previously identified `user_id` fixture bug stayed fixed.
+
+### Minimal code change
+
+`app/Models/Student.php` — added `'password'` to the existing `$hidden` array (now: user_id, password, created_at, updated_at, deleted_at). No controller, hashing, auth, registration, schema, or unrelated changes.
+
+### One guard signature correction (not a weakening)
+
+The first pre-fix attempt failed to boot: `RefreshDatabase::refreshDatabase()` is declared **public, no return type**, so the Phase 3A-I override's `protected … : void` signature was incompatible with trait composition. Fixed to `public function refreshDatabase()` (no return type) — the guard's check logic is unchanged and still runs before `parent::refreshDatabase()`.
+
+### Post-fix results
+
+- Focused: **4/4 passed, 24 assertions, 9.78s** — model `toArray()`, single GET, roster GET, and POST response all password-free with expected fields (firstName/surname/email/contact/class) intact.
+- LoginAccountTest (student/auth lifecycle): **10/10 passed, 45 assertions** — student login creation, password-update sync, email edits, collision rejection, deletion revocation, register guards, email reuse all intact. Password hashing and updates confirmed working.
+- **Full suite: 54/54 passed (50 prior + 4 new), 201 assertions, 10.99s, exit 0.**
+
+### Database isolation verification (runtime, both before and independently of tests)
+
+Forced-env diagnostic replicated PHPUnit precedence: `DB_CONNECTION=sqlite`, `DB_DATABASE=:memory:`, `DB_URL=''`, `database.default=sqlite`, `sqlite.database=:memory:`, `pdo_driver=sqlite`, `mysql_connected=NO`. Post-suite MySQL check (read-only): schema unchanged, `students+users+teachers+classes` row count = 0 — **MySQL never used by any test run**.
+
+### Files modified
+
+- `classEase/app/Models/Student.php` (one-line `$hidden` addition)
+- `classEase/tests/TestCase.php` (guard signature compatibility fix, logic unchanged)
+- `ClassEase_Project_Journal.md` (this section)
+- (Phase 3A-I state already in tree: `phpunit.xml` forced env; `StudentSerializationTest.php` untracked)
+
+Nothing committed. All user changes preserved.
+
+### Remaining security risks (unchanged backlog)
+
+- **Student own-record authorization gaps (next phase):** any student can read another student's profile (`GET /student/{id}`), subjects (`/student/{id}/subjects`), scores (`/scores/student/{id}`), homework (`/homework/student/{id}`).
+- Teacher score-writes lack class/subject ownership checks.
+- No auth rate limiting; Sanctum `expiration => null` (tokens never expire).
+- Duplicate password hash still stored in `students.password` column (now hidden from responses; storage duplication remains).
+- Email uniqueness validation-only.
+
+### Recommended next phase
+
+**Phase 3B — Student own-record authorization guards** on the four endpoints above, behind new Pest tests first, using the now-green 54-test baseline as the safety net.
+
+### Git working tree (preserved, uncommitted)
+
+`D ClassEase_Blackbook.docx`, `D ClassEase_Blackbook.pdf`, `D "Dastagir Blackbook.pdf"`, `M ClassEase_Project_Journal.md`, `D classEase/app/Models/teacher.php`, `?? classEase/app/Models/Teacher.php` (Phase 2B), `?? classEase/tests/Feature/StudentSerializationTest.php` (Phase 3A). HEAD: `a70ca9b`.
+
+### Database writes performed by this phase
+
+**NONE.** Only SELECT/SHOW statements, docker volume/container inspections, and read-only file listings (including one `docker run --rm` busybox container with the legacy volume mounted read-only for `ls`/`tr` forensics — no mysqld started, no writes).
+
+---
+
+## Phase 3B — Student Own-Record Authorization
+
+**Date/Time:** 2026-11-16, 16:15 IST · **Status:** COMPLETE — guards implemented test-first, focused suite 10/10, full suite 64/64 green.
+
+### Vulnerability
+
+Authenticated students could read **other students'** records within their own tenant via four GET endpoints (all in the shared `role:admin,teacher,student` route group, `routes/api.php:158`):
+
+- `GET /student/{id}` — `StudentController::getStudent`
+- `GET /student/{id}/subjects` — `StudentController::getStudentSubjects`
+- `GET /scores/student/{id}` — `ScoreController::getStudentScores`
+- `GET /homework/student/{id}` — `HomeworkController::getHomeworkByStudent`
+
+Existing behavior: fetch by ID + 404 check only — no ownership check. Cross-tenant access was already blocked by `TenantScope` (foreign-tenant IDs return 404, re-verified by test).
+
+### Tests written and pre-fix results
+
+`tests/Feature/StudentOwnRecordTest.php` — 10 tests with self-contained fixtures (2 students in one class, subject/score/homework fixtures, admin + teacher users):
+
+- Pre-fix run: **4 failed / 6 passed, 21 assertions, 9.74s**. The 4 failures were exactly the vulnerability (cross-student profile/subjects/scores/homework returned 200 instead of 403). Own-access (200), admin (4×200), teacher (4×200), foreign-tenant (404), unauthenticated (401) all correct — no fixture errors.
+
+### Authorization implementation
+
+Replicated the project's existing convention (`AttendanceController::canViewStudent`, private helper resolving `Student::where('user_id', $user->id)` and comparing IDs) into `StudentController`, `ScoreController`, `HomeworkController`. Each of the four methods now: fetch student → 404 if missing → 403 `"Not authorized to view this student's profile|subjects|scores|homework"` if a student-role requester targets another student's ID. `Request $request` injected into the four methods; admins/teachers unaffected; tenant scoping untouched; no policy/middleware refactor.
+
+### In-phase regression (caught by the new tests)
+
+First post-fix run: 4 homework tests returned **500** — `HomeworkController` called `$this->canViewStudent()` before the helper was added to that class. Added the identical helper → resolved. (Documented for transparency; the tests did their job.)
+
+### Post-fix and regression results
+
+- Focused suite: **10/10 passed, 21 assertions, 9.86s** — own-profile 200, cross-student 403 ×4, own subjects/scores/homework 200, admin 4×200, teacher 4×200, foreign-tenant 404, unauthenticated 401.
+- Full backend suite: **64/64 passed, 222 assertions, 10.94s, exit 0** (54 prior + 10 new) — LoginAccount, Tenancy, AttendanceCorrection, Leaderboard, DashboardFeed, TeacherWorkflow, StudentSerialization all green; no admin/teacher workflow broken.
+
+### Database isolation evidence
+
+Pre-run runtime check: forced env → `DB_CONNECTION=sqlite`, `DB_DATABASE=:memory:`, `DB_URL=''`, `database.default=sqlite`, `sqlite.database=:memory:`, `pdo_driver=sqlite`, `mysql_connected=NO`; 15× `force="true"` in phpunit.xml; `assertTestDatabaseIsolation()` gate active (tests/TestCase.php:21,54) plus the `refreshDatabase()` config gate (:30-47). Post-run MySQL check: schema unchanged, domain row counts 0.
+
+### Files changed
+
+- `app/Http/Controllers/StudentController.php` — guards on `getStudent` + `getStudentSubjects`; added `canViewStudent()`
+- `app/Http/Controllers/ScoreController.php` — guard on `getStudentScores`; added `canViewStudent()`
+- `app/Http/Controllers/HomeworkController.php` — guard on `getHomeworkByStudent`; added `canViewStudent()`
+- `tests/Feature/StudentOwnRecordTest.php` — new (10 tests)
+- `ClassEase_Project_Journal.md` — this section
+
+Preserved: all prior phases' changes, user's deletions, Phase 2B rename, untracked test files. Nothing committed.
+
+### Remaining security risks
+
+Teacher score-writes lack class/subject ownership checks; no auth rate limiting; Sanctum tokens never expire (`expiration => null`); duplicate password hash still stored in `students.password` (hidden from responses since 3A); email uniqueness validation-only.
+
+### Recommended next phase
+
+**Phase 3C — Teacher score-write ownership checks** (test-first): restrict teacher `POST/PUT/DELETE /scores` to subjects they teach, mirroring the homework pattern. Then rate limiting + Sanctum token expiry.
+
+---
+
+## Phase 3C — Teacher Score-Write Ownership Checks
+
+**Date/Time:** 2026-11-16, 16:44 IST · **Status:** COMPLETE — guards implemented test-first, focused suite 8/8, full suite **72/72** (233 assertions, exit 0).
+
+### Vulnerability
+
+Teachers could write scores for **any subject in their tenant**: `POST /api/scores`, `PUT /api/scores/{id}`, `DELETE /api/scores/{id}` (routes api.php:118-121, `role:admin,teacher` group) had no ownership check in `ScoreController` — unlike homework's `assigned_by` pattern. A teacher could fabricate or tamper with other teachers' subject results.
+
+### Tests written (2 fixture iterations, documented)
+
+`tests/Feature/TeacherScoreOwnershipTest.php` — 8 tests: teacher own-subject record (201) / record-other (403) / update-other (403) / delete-other (403); teacher own-subject update+delete (200/200); admin unrestricted (201/200/200); unauthenticated (401); foreign-tenant subject (422 via TenantExists).
+Fixture bug found and fixed during pre-fix phase: partial PUT payloads (only `marks_obtained`) tripped `lte:total_marks` → 422; payloads now include `total_marks`.
+
+### Clean pre-fix evidence
+
+**3 failed / 5 passed, 11 assertions, 9.39s** — teacher recorded/updated/deleted scores for a subject they don't teach and got **201/200/200** instead of 403. Own-subject, admin, unauth, and tenant tests behaved correctly.
+
+### Implementation (mirrors HomeworkController::canManageSubject)
+
+`ScoreController`: added `Subject`/`Teacher` imports; private `canManageSubject(?Teacher $teacher, Request $request, int $subjectId)` (admin → true; teacher must own `subject.teacherId`; no Teacher profile → 403); guards in `addScore` (after validation), `updateScore` (target subject = `validated['subject_id'] ?? score->subject_id`, before duplicate check), `deleteScore` (score's subject; `Request` injected). Messages follow the homework convention: "You can only record/update/delete scores for your own subjects".
+
+### Post-fix results
+
+- Focused: **8/8 passed, 11 assertions, 9.64s**.
+- Full suite: **72/72 passed, 233 assertions, 11.42s, exit 0** — LoginAccount, Tenancy, AttendanceCorrection, Leaderboard, DashboardFeed, TeacherWorkflow, StudentSerialization, StudentOwnRecord all still green; teacher profile/announcement/timetable workflows intact.
+
+### Database isolation evidence
+
+Pre-run runtime check: forced env → `DB_CONNECTION=sqlite`, `DB_DATABASE=:memory:`, `DB_URL=''`, `database.default=sqlite`, `sqlite.database=:memory:`, `pdo_driver=sqlite`, `mysql_connected=NO`; guard active (TestCase.php:21/30). Post-run MySQL schema and row counts unchanged.
+
+### Files changed
+
+- `app/Http/Controllers/ScoreController.php` — ownership guards on all three write methods + `canManageSubject()` helper
+- `tests/Feature/TeacherScoreOwnershipTest.php` — new (8 tests)
+- `ClassEase_Project_Journal.md` — this section
+
+Preserved: all prior phases' changes, user's deletions, 2B rename, untracked test files. Nothing committed.
+
+### Remaining security risks
+
+No auth rate limiting; Sanctum tokens never expire (`expiration => null`); duplicate password hash in `students.password` (hidden since 3A); email uniqueness validation-only; teacher ownership of announcements/timetable edits not yet audited.
+
+### Recommended next phase
+
+**Phase 3D — Auth hardening**: rate-limit `/api/login` + `/api/register` and set Sanctum token expiration, test-first. Then a git commit checkpoint of all completed work (Phases 2B–3C), then audit teacher ownership of announcements/timetable.
