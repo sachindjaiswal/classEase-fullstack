@@ -21,9 +21,11 @@ use Illuminate\Support\Facades\Route;
 // ====================
 // Authentication
 // ====================
-Route::post('/login', [AuthController::class, 'login']);
+Route::post('/login', [AuthController::class, 'login'])
+    ->middleware('throttle:login');
 
-Route::post('/register', [AuthController::class, 'register']);
+Route::post('/register', [AuthController::class, 'register'])
+    ->middleware('throttle:register');
 
 Route::get('/tenants', [TenantController::class, 'signupList']);
 

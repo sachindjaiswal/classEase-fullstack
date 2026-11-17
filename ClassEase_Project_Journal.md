@@ -1666,3 +1666,54 @@ No auth rate limiting; Sanctum tokens never expire (`expiration => null`); dupli
 ### Recommended next phase
 
 **Phase 3D — Auth hardening**: rate-limit `/api/login` + `/api/register` and set Sanctum token expiration, test-first. Then a git commit checkpoint of all completed work (Phases 2B–3C), then audit teacher ownership of announcements/timetable.
+
+## Phase 3D — Authentication Hardening (2026-11-17)
+
+Starting checkpoint: `4fb58a7` (Phases 1–3C committed).
+
+### Vulnerabilities addressed
+
+1. `/api/login` and `/api/register` were completely unthrottled (no `RateLimiter::for` definitions existed anywhere) — unlimited credential stuffing and mass account creation.
+2. Sanctum `expiration => null` — API tokens never expired.
+
+### Implementation (smallest safe change set)
+
+- `app/Providers/AppServiceProvider.php` — new `configureRateLimiters()`:
+  - login: two independent limits — 5 attempts/min per normalized email (keyed by `sha1(mb_strtolower(trim(email)))`, raw addresses never stored in cache keys) and 30 attempts/min per IP, returned as an array of `Limit` objects so the `throttle:login` middleware enforces both.
+  - register: 3 attempts/min per IP.
+- `routes/api.php` — `throttle:login` / `throttle:register` middleware on the two public routes only. No controller rewrites; `AuthController` untouched.
+- `config/sanctum.php` — `'expiration' => 60 * 24 * 7` (7 days). No schema change needed: the `personal_access_tokens` migration already had a nullable indexed `expires_at` column.
+
+### Test-first evidence
+
+New `tests/Feature/AuthHardeningTest.php` (9 tests). Pre-implementation run: **7 failed / 2 passed** (failures were exactly the vulnerabilities: no 429s, no expiry). Two tests are controls (independent registration limit, fresh-token validity) that pass before and after by design.
+
+### Environment isolation repair (new third layer)
+
+While building the deterministic window-reset test, a deeper env leak was found: phpunit.xml `force="true"` writes putenv/`$_ENV`, but docker-compose exports container env (e.g. `CACHE_STORE=redis`) into `$_SERVER`, and Laravel's `env()` reads `$_SERVER` first — so the forced array store silently lost for cache/session/queue/mail (DB vars only won because docker does not export DB_*). Fix: new `forceTestEnvironment()` in `tests/TestCase.php` syncs all 14 forced variables into `$_SERVER` before the app boots. Without it the rate limiter ran on Redis (real TTLs, cross-run state) instead of the isolated array store.
+
+### Test-session debugging notes
+
+- `RequestGuard` (Sanctum 3.2 guard wrapper) caches its resolved user for the lifetime of the singleton; within one test process, a deleted token still authenticates on later requests. Framework behavior, real HTTP unaffected (fresh process per request). The logout test therefore calls `auth()->forgetGuards()` between auth-sensitive requests.
+- `travel()` works here because the array cache store's expiry check is Carbon-fake-time-aware; token expiration also honored Carbon fake time (verified `Carbon::setTestNow` propagates to `CarbonImmutable`, the app's date class).
+
+### Results
+
+- `AuthHardeningTest`: **9/9 passed, 64 assertions** (0.50s).
+- `LoginAccountTest` + `TenancyTest`: **29/29 passed, 107 assertions**.
+- Complete suite: **81/81 passed, 297 assertions** (72 prior + 9 new), exit 0, 1.83s.
+- Isolation: pre-run diagnostic (sqlite/:memory:, PDO sqlite, cache array, MySQL unreachable in emulated env); runtime guard (DB + env layers) active on every test; post-suite live MySQL check — schema unchanged, students/users/teachers/classes rows all 0.
+
+### Compatibility impacts
+
+- Pre-existing tokens (issued before the expiration change) are judged by the global 7-day window on their `created_at` and die on deploy — users re-login. Expected for a security fix.
+- Frontend needs **no changes**: expired tokens surface as 401s which the axios interceptor already handles (clear token + redirect to /login).
+- 429 responses pass through to the login page as API error messages; optional UX polish later.
+
+### Remaining risks
+
+Duplicate password hash in `students.password` (hidden since 3A); email uniqueness validation-only; teacher ownership of announcements/timetable edits not yet audited.
+
+### Recommended next phase
+
+Git checkpoint commit of Phase 3D, then **Phase 3E** — audit teacher ownership of announcement/timetable edits.

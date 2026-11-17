@@ -19,8 +19,45 @@ abstract class TestCase extends BaseTestCase
     protected function setUp(): void
     {
         $this->assertTestDatabaseIsolation();
+        $this->forceTestEnvironment();
 
         parent::setUp();
+    }
+
+    /**
+     * Third isolation layer: aligns every phpunit.xml-forced variable in
+     * the $_SERVER superglobal, which Laravel's env() repository reads
+     * BEFORE $_ENV/putenv. Without this, container environment variables
+     * exported by docker-compose (e.g. CACHE_STORE=redis) silently win
+     * over the phpunit.xml forced values even with force="true", and
+     * tests would run against live infrastructure services (the rate
+     * limiter, sessions, queues, mail) instead of the isolated ones.
+     */
+    protected function forceTestEnvironment(): void
+    {
+        $forced = [
+            'APP_ENV',
+            'APP_MAINTENANCE_DRIVER',
+            'BCRYPT_ROUNDS',
+            'BROADCAST_CONNECTION',
+            'CACHE_STORE',
+            'DB_CONNECTION',
+            'DB_DATABASE',
+            'DB_URL',
+            'MAIL_MAILER',
+            'QUEUE_CONNECTION',
+            'SESSION_DRIVER',
+            'PULSE_ENABLED',
+            'TELESCOPE_ENABLED',
+            'NIGHTWATCH_ENABLED',
+        ];
+
+        foreach ($forced as $name) {
+            $value = getenv($name);
+            if ($value !== false) {
+                $_SERVER[$name] = $value;
+            }
+        }
     }
 
     /**
