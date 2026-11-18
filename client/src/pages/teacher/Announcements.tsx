@@ -1,29 +1,18 @@
 import { FormEvent, useEffect, useState } from 'react';
 import { useAuth } from '@/context/AuthContext';
-import { getTeacherMe, getTeacherSubjects } from '@/api/teachers';
+import { getTeacherMe } from '@/api/teachers';
 import {
     getAnnouncements,
     createAnnouncement,
     updateAnnouncement,
     deleteAnnouncement,
 } from '@/api/announcements';
-import type { Announcement, ClassSummary, SubjectFull } from '@/types';
+import type { Announcement, ClassSummary } from '@/types';
 import Button from '@/components/Button';
-
-const classesFromSubjects = (subjects: SubjectFull[]): ClassSummary[] => {
-    const map = new Map<number, ClassSummary>();
-    subjects.forEach((s) => {
-        map.set(
-            s.classId,
-            s.class ?? { id: s.classId, class_name: `Class ${s.classId}` },
-        );
-    });
-    return Array.from(map.values());
-};
 
 export default function TeacherAnnouncements() {
     const { user } = useAuth();
-    const [subjects, setSubjects] = useState<SubjectFull[]>([]);
+    const [classes, setClasses] = useState<ClassSummary[]>([]);
     const [announcements, setAnnouncements] = useState<Announcement[]>([]);
     const [form, setForm] = useState({ class_id: '', title: '', description: '' });
     const [editingId, setEditingId] = useState<number | null>(null);
@@ -36,8 +25,15 @@ export default function TeacherAnnouncements() {
         if (!user) return;
 
         getTeacherMe()
-            .then((res) => getTeacherSubjects(res.data.id))
-            .then((res) => setSubjects(res.data.subjects))
+            .then((res) => {
+                const assigned = res.data.classes ?? [];
+                setClasses(assigned);
+                setForm((f) =>
+                    f.class_id === '' && assigned.length > 0
+                        ? { ...f, class_id: String(assigned[0].id) }
+                        : f,
+                );
+            })
             .catch(() => {});
 
         getAnnouncements()
@@ -108,14 +104,17 @@ export default function TeacherAnnouncements() {
         }
     };
 
-    const classes = classesFromSubjects(subjects);
+    // Teachers manage only announcements they personally created;
+    // comparison is serialized-safe (number/string).
+    const canTouch = (a: Announcement) =>
+        Number(a.poster?.id) === Number(user?.id);
 
     return (
         <div>
             <div>
                 <h1 className="text-2xl font-semibold text-ink2">Announcements</h1>
                 <p className="mt-1 text-sm text-muted">
-                    Post notices to your classes or everyone
+                    Post notices to your assigned classes
                 </p>
             </div>
 
@@ -130,7 +129,6 @@ export default function TeacherAnnouncements() {
                         onChange={(e) => update('class_id', e.target.value)}
                         className="input"
                     >
-                        <option value="">All classes (general announcement)</option>
                         {classes.map((c) => (
                             <option key={c.id} value={c.id}>
                                 {c.class_name}
@@ -180,7 +178,7 @@ export default function TeacherAnnouncements() {
 
             {classes.length === 0 && (
                 <p className="mt-4 rounded-md bg-base px-3 py-2 text-xs text-muted">
-                    You have no classes with subjects assigned yet.
+                    You have no assigned classes yet.
                 </p>
             )}
 
@@ -230,18 +228,22 @@ export default function TeacherAnnouncements() {
                                             {formatDate(a.created_at)}
                                         </td>
                                         <td className="whitespace-nowrap px-5 py-3 text-right">
-                                            <button
-                                                onClick={() => startEdit(a)}
-                                                className="mr-4 text-sm font-medium text-ink hover:underline"
-                                            >
-                                                Edit
-                                            </button>
-                                            <button
-                                                onClick={() => handleDelete(a.id)}
-                                                className="text-sm font-medium text-danger hover:underline"
-                                            >
-                                                Delete
-                                            </button>
+                                            {canTouch(a) && (
+                                                <>
+                                                    <button
+                                                        onClick={() => startEdit(a)}
+                                                        className="mr-4 text-sm font-medium text-ink hover:underline"
+                                                    >
+                                                        Edit
+                                                    </button>
+                                                    <button
+                                                        onClick={() => handleDelete(a.id)}
+                                                        className="text-sm font-medium text-danger hover:underline"
+                                                    >
+                                                        Delete
+                                                    </button>
+                                                </>
+                                            )}
                                         </td>
                                     </tr>
                                 ))}

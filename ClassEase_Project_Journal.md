@@ -1717,3 +1717,185 @@ Duplicate password hash in `students.password` (hidden since 3A); email uniquene
 ### Recommended next phase
 
 Git checkpoint commit of Phase 3D, then **Phase 3E** — audit teacher ownership of announcement/timetable edits.
+
+## Phase 3E — Phase 1 Helpers (2026-11-17)
+
+Starting checkpoint: `0f53641` (Phase 3D committed). Phase 1 of the approved Phase 3E plan is complete and reviewed; this entry was appended after that review. Scope was deliberately limited to reusable authorization helpers — no route, controller, migration, schema, frontend, or route-behavior changes.
+
+### Implementation decisions
+
+- `app/Models/Teacher.php` — added `Teacher::authorizedClassIds(): Collection<int, int>`:
+  - Class access is the union of the two real assignment paths: `classes.class_teacher` (class-teacher assignment) and `subjects.teacherId` (subject-teacher assignment).
+  - Uses the existing `Teacher::classes()` and `Teacher::subjects()` relationships, so both queries inherit the models' `TenantScope` automatically.
+  - Merges the two relation plucks, filters nulls, casts to integers, deduplicates, and returns values.
+  - Teacher identity is resolved through `Teacher`, not the authenticated user ID; `teachers.id` and `users.id` are never treated as interchangeable.
+- `app/Models/Announcement.php` — added reusable student visibility logic:
+  - `scopeVisibleToStudentClass()` restricts a query to `class_id = null` (general) plus announcements for the student's own class.
+  - `isVisibleToStudentClass()` performs the same rule for one already-loaded announcement.
+  - The global `TenantScope` remains in effect for caller queries; the helpers add no tenant bypass.
+- `tests/Feature/AuthorizationHelpersTest.php` — new focused helper suite with 10 tests:
+  - Subject-teacher access, class-teacher access, union/deduplication, mixed assignments, other-teacher exclusion, and empty teacher.
+  - General + own-class announcement visibility, other-class rejection, and single-record predicate behavior.
+  - Foreign-tenant isolation checks for both teacher class access and announcement visibility.
+
+### Verification results
+
+- `AuthorizationHelpersTest`: **10 passed, 12 assertions**.
+- Full regression suite: **91 passed, 309 assertions**, no failures. Baseline was 81 tests; the 10 new helper tests account for the increase.
+- Pre-run isolation check: effective `database.default=sqlite`, effective database `:memory:`, `DB::connection()->getDriverName()=sqlite`, `PDO::ATTR_DRIVER_NAME=sqlite`. No MySQL connection was used by tests.
+- Existing isolation safeguards in `tests/TestCase.php` and `phpunit.xml` were not modified.
+- Laravel Pint fixed one `phpdoc_align` issue in `Announcement.php`; no behavior change.
+
+### Scope verification
+
+Exactly three files changed: `app/Models/Teacher.php`, `app/Models/Announcement.php`, and `tests/Feature/AuthorizationHelpersTest.php` (new).
+
+No changes were made to routes, controllers, migrations or schema, frontend files, `tests/TestCase.php`, or `phpunit.xml`.
+
+Git state at completion: HEAD remains `0f53641`. The three unrelated user deletions (`ClassEase_Blackbook.docx`, `ClassEase_Blackbook.pdf`, `Dastagir Blackbook.pdf`) remain untouched and unstaged. Nothing was staged or committed.
+
+### Next phase (not started)
+
+**Phase 2** — apply these helpers to announcement and timetable authorization: move announcement/timetable writes toward the approved permission matrix, enforce teacher own-post update/delete rules, enforce student own-class/general read scoping on every announcement read endpoint, enforce timetable read scoping, and add the corresponding authorization tests. Do not begin until explicitly approved.
+
+## Phase 3E — Phase 2: Announcement Authorization (2026-11-17)
+
+Starting checkpoint: `0f53641` (unchanged). Phase 2 implemented announcement authorization end-to-end and was approved after a final review and one narrow correction. Scope: announcements only — no timetable authorization, tenant suspension, subscription, migration, or auth-framework work.
+
+### Backend authorization
+
+- Tenant Admin (`admin`) retains full announcement management within their own tenant: list, create (class or general), update, delete.
+- Teachers can view all announcements within their tenant.
+- Teachers can create announcements only for classes assigned through either `classes.class_teacher` or `subjects.teacherId`, checked via the Phase 1 `Teacher::authorizedClassIds()` union.
+- Teachers cannot create general announcements (`class_id = null` returns 403).
+- Teachers can update or delete only announcements they personally created (`announcements.posted_by` compared against the authenticated `users.id`, never `teachers.id`).
+- Teacher updates must keep a non-null `class_id` that is currently authorized to that teacher — moving to an unassigned class or converting to general is rejected, closing the update-to-general loophole. `posted_by` is not in update validation, so the creator cannot be changed.
+- Students can view general announcements and announcements belonging to their own class; other-class announcements are denied (403 on the class and single-record endpoints).
+- `GET /api/announcements/student/{studentId}` now enforces the existing self-record pattern (mirrors `StudentController::canViewStudent`): a student may only request their own Student record; foreign-tenant students 404 through the tenant scope.
+- Dashboard teacher announcement feeds now include all tenant announcements (the previous assigned-class filter was removed); homework scoping, student scoping, and the response contract are unchanged.
+- All queries stay on the Eloquent `Announcement`/`Student` models — `TenantScope` remains active; no `withoutGlobalScopes`, no raw SQL.
+- Platform Admin remains excluded from tenant announcement operations through the existing `RoleMiddleware` route groups; no route changes were needed (`routes/api.php` untouched).
+
+### Teacher class-union correction
+
+The initial Phase 2 review found a defect: `getTeacherMe()` built its `classes` payload from `$teacher->classes()` only — the `classes.class_teacher` path — omitting subject-only teacher assignments. Frontend announcement class selectors consumed that payload, so subject-only teachers lost their class options (a functional regression; backend authorization itself was already correct). The correction:
+
+- `getTeacherMe()` now sources the union from `Teacher::authorizedClassIds()` and fetches the matching records through the tenant-scoped Eloquent `classes` model query (`whereIn` on the authorized IDs).
+- The response keeps its existing structure and fields (`id`, `class_name`, `section`, `room_no`) and all other teacher profile fields; tenant scoping and deduplication are preserved; an empty authorized-class collection is handled safely (`whereIn` with an empty set matches no rows).
+
+### Frontend alignment
+
+- `teacher/Announcements.tsx` uses the `/teacher/me` class list for announcement audience options.
+- `NoticesTasks.tsx` uses the same teacher class list.
+- Teachers no longer receive a general-announcement option in either form.
+- Teacher edit/delete controls are shown only for announcements they created (ownership compared against the authenticated user id, serialized-safe).
+- Tenant Admin announcement management remains unchanged.
+- No frontend changes were required for the final class-union correction.
+
+### Tests and verification
+
+- New `tests/Feature/AnnouncementAuthorizationTest.php`: **36 tests** covering the full matrix (Tenant Admin, Teacher create/update/delete ownership, Student read scoping and own-record feeds, Platform Admin denials, tenant isolation, dashboard feed) through direct HTTP requests.
+- New `/teacher/me` assigned-class union regression test in `TeacherWorkflowTest.php`: subject-only, class-teacher-only, and both-path classes appear; a genuinely foreign-tenant class linked through both paths is excluded; deduplicated and field-complete.
+- Focused verification after correction: `TeacherWorkflowTest` + `AnnouncementAuthorizationTest` — **41 passed, 125 assertions**.
+- Full backend suite after correction: **130 passed, 425 assertions**.
+- Pint check on the three touched PHP files (`AnnouncementController`, `DashboardController`, `TeacherController` and the touched test files): passed (one cosmetic unary-operator spacing fix applied to the new `getTeacherMe` code).
+- Frontend build from the earlier Phase 2 implementation: passed, including the TypeScript build (`tsc -b` + `vite build`; executed in a temporary replica because `client/node_modules` is root-owned and not writable in this environment).
+- Test isolation verified before every run: `phpunit.xml` 14 forced entries, `tests/TestCase.php` guards intact, effective `database.default=sqlite`, database `:memory:`, empty `DB_URL`, and actual `PDO::ATTR_DRIVER_NAME=sqlite`. No MySQL connection opened during test execution.
+- No migrations or destructive database operations were run.
+
+### Review outcome
+
+- The initial Phase 2 review found the `/teacher/me` class-union defect described above.
+- A narrow correction and regression test resolved it.
+- Final review approved Phase 2.
+- No files were staged or committed during the implementation and review; HEAD remains `0f53641` and the three unrelated user deletions remain untouched and unstaged.
+
+### Next phase (not started)
+
+**Phase 3** — timetable authorization: enforce teacher read/write scoping on timetable endpoints using the same approved class-union rules. Do not begin until explicitly approved.
+
+## Phase 3 — Timetable Authorization, Integrity and Occupied-Slot Replacement (2026-11-18)
+
+Starting checkpoint: `0f53641` (unchanged). Phase 3 hardened the timetable endpoints end-to-end: role-based authorization, tenant-scoped reads, subject-ownership and duplicate-batch integrity rules, cross-class teacher availability, and transactional replacement of an occupied destination slot on update. No routes, migrations, schema, or models were changed; the Phase 1 class-union helper was reused.
+
+### Objectives and scope
+
+- Align timetable read/write permissions with the approved matrix (Platform Admin, Tenant Admin, Teacher, Student).
+- Enforce integrity rules that were previously missing: subject belongs to the slot's class, no duplicate `(day, period)` pairs in a batch, no teacher double-booked across classes at the same time, and deterministic handling of updates into an occupied slot.
+- Keep all queries tenant-scoped through the existing `TenantScope`/`BelongsToTenant` machinery; no `withoutGlobalScopes`, raw SQL, or schema changes.
+
+### Authorization rules by role
+
+- **Platform Admin** — no institute timetable reads or writes; denied by the existing `RoleMiddleware` route groups (writes `role:admin,teacher`, reads `role:admin,teacher,student`). Remains a SaaS operations role.
+- **Tenant Admin (`admin`)** — full timetable CRUD within their own tenant. Read endpoints use tenant-scoped `classes::find`/`Teacher::find`, so foreign or missing resources return 404.
+- **Teacher** — read-only. All three write actions (`saveTimetable`, `updateTimetable`, `deleteTimetable`) deny teachers as their first statement with `403` and the message `Teachers have read-only timetable access.`, before validation, lookup, deletion, or any mutation. Reads: a teacher may view their own teacher timetable (compared against `$user->teacher?->id`, never the user id) and class timetables for classes in their authorized union; other teachers/classes return 403, missing teacher profile returns 403.
+- **Student** — read-only. May view only their own class timetable (`$user->student?->classId`); any other class returns 403; the teacher-timetable endpoint always returns 403. Write access is denied at the route layer (students are not in the write role group).
+- Role denials are evaluated before tenant-scoped lookups, so teachers/students receive 403 (not 404) for foreign resources, preventing tenant enumeration.
+
+### Teacher authorized-class union
+
+`Teacher::authorizedClassIds()` (Phase 1) returns the tenant-scoped, deduplicated union of `classes.class_teacher` and `subjects.teacherId` assignments. Class-time table reads and `/teacher/me` class lists both use this union; subject-only and class-teacher-only assignments are equally valid, and foreign-tenant assignments are excluded by the tenant scope.
+
+### Teacher timetable frontend (read-only)
+
+`client/src/pages/teacher/Timetable.tsx` was converted from a full editor to a read-only viewer. It uses `getTeacherMe()` for the teacher id and assigned-class union, fetches own periods via `getTimetableByTeacher(teacherId)`, offers a class switcher sourced from `/teacher/me`, and renders both grids through the shared `TimetableView`. All editing/saving (`saveTimetable`, subject lookups, grid state, add/remove-period controls) was removed; no write API functions remain imported or called. Loading, empty, and error states are preserved, and the "Your periods this week" section renders even when the teacher has no assigned classes.
+
+### Subject ownership and batch duplicates
+
+- `saveTimetable` validates each non-null `slots.*.subject_id` against the requested class using `TenantExists::make('subjects')->where('classId', $classId)`, so a same-tenant subject from another class is rejected with 422. Ownership is enforced only for slots remaining after the optional `day` filter, matching the fact that filtered-out slots are not written.
+- Duplicate `(day, period)` pairs within the effective batch are rejected with a 422 `slots` validation error **before** any existing entries are deleted. The batch endpoint has no transaction, so validation-before-deletion ordering is the safety guarantee; omitted-slot replacement behavior for valid batches is preserved.
+- `updateTimetable` applies the same class-ownership rule for `subject_id` against the entry's existing `class_id`.
+
+### Cross-class teacher availability
+
+A teacher may not be scheduled in two different classes at the same day and period; multiple classes may otherwise share a day/period. The effective teacher is derived exactly as the write path does (explicit `teacher_id`, else the subject's teacher), and the effective day/period/teacher are computed from submitted-or-existing values for partial updates. Availability is checked within the tenant, excluding the class being written and the current entry, and returns the established 422 `teacher_id` validation response on a genuine cross-class conflict. For batch saves, availability is checked against existing entries in other classes and between effective slots, always before the destructive delete.
+
+### Occupied-slot replacement
+
+When an Admin/Principal updates an entry into a slot already occupied in the same class, the destination occupant is **replaced**, not swapped:
+
+- The source entry keeps its id and is updated into the destination day/period.
+- Only the destination occupant is deleted; the displaced entry is never moved to the source slot, and no second record is created.
+- The availability check runs before deletion; a genuine cross-class teacher conflict aborts with 422 and preserves both records.
+- If the effective destination is unoccupied, or is the entry itself, nothing is deleted.
+- Deletion and update run inside a single `DB::transaction`, so a failure rolls back and neither record is lost.
+- `lockForUpdate()` is applied to both reads (a no-op on SQLite; effective on MySQL) to reduce concurrent-update races.
+
+### Files changed (Phase 3)
+
+- `app/Http/Controllers/TimetableController.php` — role checks on all five actions, subject-ownership validation, duplicate-batch detection, `assertTeachersAvailable()`, and transactional occupied-slot replacement.
+- `tests/Feature/TimetableAuthorizationTest.php` (new) — full role/integrity/replacement matrix.
+- `tests/Feature/TeacherWorkflowTest.php` — teacher timetable-save test replaced with a teacher-denial-plus-DB-unchanged test and a Tenant Admin save/read-back test.
+- `client/src/pages/teacher/Timetable.tsx` — read-only viewer.
+
+No changes to `routes/api.php`, migrations, `app/Models/Timetable.php`, the admin timetable grid, the student timetable page, `TimetableView`, or Phase 1/Phase 2 code.
+
+### Test coverage and verification
+
+- `TimetableAuthorizationTest`: **49 passed / 180 assertions**.
+- `TeacherWorkflowTest`: **6 passed / 35 assertions**.
+- Full backend suite: **180 passed / 614 assertions**.
+- Failures: **0**. Skipped: **0**.
+- Laravel Pint on the modified PHP files: **passed**.
+- Coverage includes tenant-admin CRUD, teacher/student/platform-admin denials, tenant isolation, suspension inheritance, subject ownership, duplicate batches and day filtering, cross-class teacher availability, and occupied-slot replacement (source id preserved, occupant deleted, no swap, same-slot no-op, cross-class rejection preserving both records, other tenants untouched).
+
+### Test database isolation
+
+- `phpunit.xml`: **14** forced environment entries and **15** `force="true"` occurrences.
+- `tests/TestCase.php`: pre-boot isolation guard, `forceTestEnvironment()`, and the `refreshDatabase()` effective-configuration gate remain intact.
+- Effective runtime configuration: `database.default=sqlite`, database `:memory:`, empty `DB_URL`, array cache/session, sync queue.
+- Actual connection driver: `PDO::ATTR_DRIVER_NAME=sqlite`; no MySQL connection was opened during tests.
+- No `migrate:fresh`, `db:wipe`, or destructive SQL was run.
+
+### Remaining limitations
+
+- `lockForUpdate()` provides no meaningful row locking on SQLite; on MySQL it reduces (but does not eliminate) races.
+- A rare concurrent insertion of the same destination slot can still hit the unique constraint and surface as a database error unless a follow-up translates it.
+- Batch `saveTimetable` does not use occupied-slot replacement semantics; replacement applies only to the individual update endpoint.
+- Changing a subject via `updateTimetable` does not automatically derive a new `teacher_id`; the endpoint's established "submit teacher explicitly" semantics are preserved.
+- The `(class_id, day, period)` unique constraint was **not** changed; it remains the structural guarantee against duplicate slots, and replacement deletes the occupant before updating to respect it.
+
+### Review outcome
+
+- Final read-only review found no blocking defect; authorization, integrity, and replacement behavior match the approved rules.
+- No files were staged or committed; HEAD remains `0f53641`, and the three unrelated user deletions remain untouched and unstaged.

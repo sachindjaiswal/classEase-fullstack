@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\classes;
 use App\Models\Subject;
 use App\Models\Teacher;
 use App\Models\User;
@@ -43,7 +44,15 @@ class TeacherController extends Controller
             ], 404);
         }
 
-        return response()->json($teacher, 200);
+        return response()->json(array_merge($teacher->toArray(), [
+            // Classes the teacher may post announcements to: the
+            // tenant-scoped union of class-teacher and subject-teacher
+            // assignments, sourced from Teacher::authorizedClassIds().
+            'classes' => classes::query()
+                ->whereIn('classes.id', $teacher->authorizedClassIds())
+                ->get(['classes.id', 'classes.class_name', 'classes.section', 'classes.room_no'])
+                ->values(),
+        ]), 200);
     }
 
     // Add teacher

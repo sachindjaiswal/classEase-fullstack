@@ -7,6 +7,7 @@ use App\Models\Student;
 use App\Models\Subject;
 use App\Models\Teacher;
 use App\Models\User;
+use App\Tenant\TenantContext;
 use Illuminate\Support\Facades\Hash;
 use Laravel\Sanctum\Sanctum;
 
@@ -129,4 +130,48 @@ test('student dashboard feed shows only their class and general notices', functi
         ->assertJsonPath('announcements.1.title', 'Class 1 news')
         ->assertJsonCount(1, 'homeworks')
         ->assertJsonPath('homeworks.0.title', 'Algebra worksheet');
+});
+
+test('teacher dashboard feed shows every tenant announcement including other classes', function () {
+    $class1 = feedClass('Grade 10');
+    $class2 = feedClass('Grade 11');
+    $teacher = feedTeacherProfile();
+    $subject = Subject::create([
+        'classId' => $class1->id,
+        'subjectName' => 'Mathematics',
+        'teacherId' => $teacher->id,
+    ]);
+
+    Announcement::create(['class_id' => null, 'title' => 'Holiday notice']);
+    Announcement::create(['class_id' => $class1->id, 'title' => 'Own class news']);
+    Announcement::create(['class_id' => $class2->id, 'title' => 'Other class news']);
+    Homework::create([
+        'class_id' => $class1->id,
+        'subject_id' => $subject->id,
+        'assigned_by' => $teacher->id,
+        'title' => 'Algebra worksheet',
+        'assigned_date' => '2026-09-01',
+        'due_date' => '2026-09-10',
+    ]);
+
+    Sanctum::actingAs(User::find($teacher->user_id));
+
+    $this->getJson('/api/dashboard/feed')
+        ->assertOk()
+        ->assertJsonCount(3, 'announcements');
+
+    $titles = collect($this->getJson('/api/dashboard/feed')->json('announcements'))->pluck('title');
+
+    expect($titles)->toContain('Holiday notice', 'Own class news', 'Other class news');
+});
+
+test('platform admin cannot view the dashboard feed', function () {
+    $previous = TenantContext::id();
+    TenantContext::set(null);
+    $platform = User::factory()->create(['role' => 'platform_admin', 'tenant_id' => null]);
+    TenantContext::set($previous);
+
+    Sanctum::actingAs($platform);
+
+    $this->getJson('/api/dashboard/feed')->assertForbidden();
 });

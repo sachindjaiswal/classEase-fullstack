@@ -12,15 +12,39 @@ class AnnouncementController extends Controller
 {
     public function createAnnouncement(Request $request): JsonResponse
     {
+        $user = $request->user();
+
         $validated = $request->validate([
             'class_id' => ['nullable', TenantExists::make('classes')],
             'title' => 'required|string|max:255',
             'description' => 'nullable|string',
         ]);
 
+        if ($user->role === 'teacher') {
+            $teacher = $user->teacher;
+
+            if (! $teacher) {
+                return response()->json([
+                    'message' => 'You are not authorized to create announcements.',
+                ], 403);
+            }
+
+            if ($validated['class_id'] === null) {
+                return response()->json([
+                    'message' => 'Teachers cannot create general announcements.',
+                ], 403);
+            }
+
+            if (! $teacher->authorizedClassIds()->contains((int) $validated['class_id'])) {
+                return response()->json([
+                    'message' => 'You are not assigned to this class.',
+                ], 403);
+            }
+        }
+
         $announcement = Announcement::create([
             ...$validated,
-            'posted_by' => $request->user()?->id,
+            'posted_by' => $user->id,
         ]);
 
         return response()->json([
@@ -29,11 +53,23 @@ class AnnouncementController extends Controller
         ], 201);
     }
 
-    public function getAnnouncements(): JsonResponse
+    public function getAnnouncements(Request $request): JsonResponse
     {
-        $announcements = Announcement::with(['class', 'poster:id,name'])
-            ->orderBy('created_at', 'desc')
-            ->get();
+        $user = $request->user();
+
+        $query = Announcement::with(['class', 'poster:id,name']);
+
+        if ($user->role === 'student') {
+            $classId = $user->student?->classId;
+
+            if ($classId === null) {
+                $query->whereNull('class_id');
+            } else {
+                $query->visibleToStudentClass((int) $classId);
+            }
+        }
+
+        $announcements = $query->orderBy('created_at', 'desc')->get();
 
         return response()->json([
             'message' => 'Announcements retrieved successfully',
@@ -41,8 +77,20 @@ class AnnouncementController extends Controller
         ], 200);
     }
 
-    public function getAnnouncementsByClass(int $classId): JsonResponse
+    public function getAnnouncementsByClass(Request $request, int $classId): JsonResponse
     {
+        $user = $request->user();
+
+        if ($user->role === 'student') {
+            $ownClassId = $user->student?->classId;
+
+            if ($ownClassId === null || (int) $classId !== (int) $ownClassId) {
+                return response()->json([
+                    'message' => 'You are not authorized to view this class feed.',
+                ], 403);
+            }
+        }
+
         $announcements = Announcement::where(function ($query) use ($classId) {
             $query->where('class_id', $classId)
                 ->orWhereNull('class_id');
@@ -57,12 +105,24 @@ class AnnouncementController extends Controller
         ], 200);
     }
 
-    public function getAnnouncement(int $id): JsonResponse
+    public function getAnnouncement(Request $request, int $id): JsonResponse
     {
         $announcement = Announcement::with(['class', 'poster:id,name'])->find($id);
 
         if (! $announcement) {
             return response()->json(['message' => 'Announcement not found'], 404);
+        }
+
+        $user = $request->user();
+
+        if ($user->role === 'student') {
+            $classId = (int) ($user->student?->classId ?? 0);
+
+            if (! $announcement->isVisibleToStudentClass($classId)) {
+                return response()->json([
+                    'message' => 'You are not authorized to view this announcement.',
+                ], 403);
+            }
         }
 
         return response()->json([
@@ -85,6 +145,28 @@ class AnnouncementController extends Controller
             'description' => 'nullable|string',
         ]);
 
+        $user = $request->user();
+
+        if ($user->role === 'teacher') {
+            $teacher = $user->teacher;
+
+            if (! $teacher || (int) $announcement->posted_by !== (int) $user->id) {
+                return response()->json([
+                    'message' => 'You can only update announcements you created.',
+                ], 403);
+            }
+
+            $newClassId = array_key_exists('class_id', $validated)
+                ? $validated['class_id']
+                : $announcement->class_id;
+
+            if ($newClassId === null || ! $teacher->authorizedClassIds()->contains((int) $newClassId)) {
+                return response()->json([
+                    'message' => 'You can only keep this announcement in a class you are assigned to.',
+                ], 403);
+            }
+        }
+
         $announcement->update($validated);
 
         return response()->json([
@@ -93,12 +175,20 @@ class AnnouncementController extends Controller
         ], 200);
     }
 
-    public function deleteAnnouncement(int $id): JsonResponse
+    public function deleteAnnouncement(Request $request, int $id): JsonResponse
     {
         $announcement = Announcement::find($id);
 
         if (! $announcement) {
             return response()->json(['message' => 'Announcement not found'], 404);
+        }
+
+        $user = $request->user();
+
+        if ($user->role === 'teacher' && (int) $announcement->posted_by !== (int) $user->id) {
+            return response()->json([
+                'message' => 'You can only delete announcements you created.',
+            ], 403);
         }
 
         $announcement->delete();
@@ -108,12 +198,18 @@ class AnnouncementController extends Controller
         ], 200);
     }
 
-    public function getAnnouncementsByStudent(int $studentId): JsonResponse
+    public function getAnnouncementsByStudent(Request $request, int $studentId): JsonResponse
     {
         $student = Student::find($studentId);
 
         if (! $student) {
             return response()->json(['message' => 'Student not found'], 404);
+        }
+
+        if (! $this->canViewStudent($request, $student)) {
+            return response()->json([
+                'message' => "You are not authorized to view this student's announcements.",
+            ], 403);
         }
 
         $announcements = Announcement::where(function ($query) use ($student) {
@@ -128,5 +224,21 @@ class AnnouncementController extends Controller
             'message' => 'Announcements retrieved successfully',
             'announcements' => $announcements,
         ], 200);
+    }
+
+    /**
+     * Existing self-record authorization pattern (mirrors
+     * StudentController::canViewStudent): students may only access their
+     * own Student record; staff roles keep their existing access.
+     */
+    private function canViewStudent(Request $request, Student $student): bool
+    {
+        if ($request->user()?->role !== 'student') {
+            return true;
+        }
+
+        $own = Student::where('user_id', $request->user()->id)->first();
+
+        return $own !== null && $own->id === $student->id;
     }
 }

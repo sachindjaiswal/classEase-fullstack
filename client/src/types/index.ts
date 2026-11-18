@@ -61,6 +61,7 @@ export interface Teacher {
   contact: string;
   designation: string;
   monthly_salary: number;
+  classes?: ClassSummary[];
 }
 
 export type TeacherInput = Omit<Teacher, 'id'> & {

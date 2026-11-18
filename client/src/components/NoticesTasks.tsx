@@ -280,19 +280,11 @@ export default function NoticesTasks({ announcements, homeworks, onChanged }: No
         getTeacherMe()
             .then((me) => {
                 setTeacherId(me.data.id);
+                setClasses(me.data.classes ?? []);
                 return getTeacherSubjects(me.data.id);
             })
             .then((res) => {
-                const subs = res.data.subjects;
-                setSubjects(subs);
-                const map = new Map<number, ClassSummary>();
-                subs.forEach((s) => {
-                    map.set(
-                        s.classId,
-                        s.class ?? { id: s.classId, class_name: `Class ${s.classId}` },
-                    );
-                });
-                setClasses(Array.from(map.values()));
+                setSubjects(res.data.subjects);
             })
             .catch(() => {});
     }, [canManage, isAdmin]);
@@ -438,6 +430,11 @@ export default function NoticesTasks({ announcements, homeworks, onChanged }: No
     const canTouchTask = (hw: Homework) =>
         isAdmin || (isTeacher && teacherId !== null && hw.assigned_by === teacherId);
 
+    // Teachers manage only notices they personally created; Tenant Admin
+    // keeps full management. Comparison is serialized-safe (number/string).
+    const canTouchNotice = (a: Announcement) =>
+        isAdmin || (isTeacher && Number(a.poster?.id) === Number(user?.id));
+
     return (
         <div className="grid grid-cols-1 gap-4 sm:gap-6 xl:grid-cols-2">
             <Panel
@@ -501,7 +498,7 @@ export default function NoticesTasks({ announcements, homeworks, onChanged }: No
                                     }
                                     className="input"
                                 >
-                                    <option value="">All classes (general)</option>
+                                    {!isTeacher && <option value="">All classes (general)</option>}
                                     {classes.map((c) => (
                                         <option key={c.id} value={c.id}>
                                             {c.class_name}
@@ -604,7 +601,7 @@ export default function NoticesTasks({ announcements, homeworks, onChanged }: No
                                         </span>
                                     </div>
                                 </div>
-                                {canManage && (
+                                {canManage && canTouchNotice(a) && (
                                     <div className="flex shrink-0 gap-1 sm:opacity-0 sm:transition-opacity sm:group-hover:opacity-100 sm:focus-within:opacity-100">
                                         <RowAction
                                             label="Edit"

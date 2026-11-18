@@ -6,7 +6,10 @@ use App\Models\Score;
 use App\Models\Student;
 use App\Models\Subject;
 use App\Models\Teacher;
+use App\Models\Tenant;
+use App\Models\Timetable;
 use App\Models\User;
+use App\Tenant\TenantContext;
 use Illuminate\Support\Facades\Hash;
 use Laravel\Sanctum\Sanctum;
 
@@ -64,6 +67,71 @@ test('a teacher can resolve their own profile via /teacher/me', function () {
         ->assertJsonPath('email', $teacher->email);
 });
 
+test('/teacher/me exposes the assigned-class union from both relationships', function () {
+    // Subject-only class: assigned through subjects.teacherId, with no
+    // classes.class_teacher assignment to this teacher.
+    [$user, $teacher, $subjectOnlyClass] = classroomTeacher();
+
+    // Class-teacher-only class: assigned through classes.class_teacher,
+    // with no subject taught by this teacher.
+    $classTeacherOnlyClass = classes::create([
+        'class_name' => 'Grade 11',
+        'section' => 'B',
+        'room_no' => '102',
+    ]);
+    $classTeacherOnlyClass->update(['class_teacher' => $teacher->id]);
+
+    // Class assigned through both relationships: must appear once.
+    $bothClass = classes::create([
+        'class_teacher' => $teacher->id,
+        'class_name' => 'Grade 12',
+        'section' => 'C',
+        'room_no' => '103',
+    ]);
+    Subject::create([
+        'classId' => $bothClass->id,
+        'subjectName' => 'Physics',
+        'teacherId' => $teacher->id,
+    ]);
+
+    // Foreign-tenant class genuinely associated with this teacher through
+    // both assignment paths: tenant scoping must exclude it.
+    $foreignTenant = Tenant::query()->firstOrCreate(
+        ['slug' => 'workflow-other-school'],
+        ['name' => 'Workflow Other School'],
+    );
+    $previous = TenantContext::id();
+    TenantContext::set((int) $foreignTenant->id);
+    $foreignClass = classes::create([
+        'class_teacher' => $teacher->id,
+        'class_name' => 'Foreign Class',
+        'section' => 'Z',
+        'room_no' => '999',
+    ]);
+    Subject::create([
+        'classId' => $foreignClass->id,
+        'subjectName' => 'Foreign Physics',
+        'teacherId' => $teacher->id,
+    ]);
+    TenantContext::set($previous);
+
+    Sanctum::actingAs($user);
+
+    $returned = collect($this->getJson('/api/teacher/me')->assertOk()->json('classes'));
+    $ids = $returned->pluck('id');
+
+    expect($ids)->toContain($subjectOnlyClass->id)
+        ->toContain($classTeacherOnlyClass->id)
+        ->toContain($bothClass->id)
+        ->not->toContain($foreignClass->id)
+        ->toHaveCount(3)
+        ->and($ids->unique()->count())->toBe(3)
+        ->and($returned->pluck('class_name'))->toContain('Grade 10', 'Grade 11', 'Grade 12')
+        ->and($returned->every(
+            fn ($class): bool => isset($class['id'], $class['class_name'], $class['section'], $class['room_no']),
+        ))->toBeTrue();
+});
+
 test('a teacher can post an announcement to a class they teach', function () {
     [$user, , $class] = classroomTeacher();
 
@@ -99,10 +167,47 @@ test('a teacher can record a score for a subject they teach', function () {
     expect(Score::where('student_id', $student->id)->exists())->toBeTrue();
 });
 
-test('a teacher can save a timetable for a class they teach', function () {
+test('a teacher cannot save a timetable', function () {
     [$user, $teacher, $class, $subject] = classroomTeacher();
 
+    Timetable::create([
+        'class_id' => $class->id,
+        'day' => 'Monday',
+        'period' => '1st',
+        'subject_id' => $subject->id,
+        'teacher_id' => $teacher->id,
+    ]);
+
     Sanctum::actingAs($user);
+
+    // Batch save omitting the existing entry: denial must happen before
+    // the omitted-entry delete, so the existing slot must survive.
+    $this->postJson('/api/timetable', [
+        'class_id' => $class->id,
+        'slots' => [
+            [
+                'day' => 'Tuesday',
+                'period' => '1st',
+                'subject_id' => $subject->id,
+            ],
+        ],
+    ])->assertForbidden()
+        ->assertJsonPath('message', 'Teachers have read-only timetable access.');
+
+    $remaining = Timetable::where('class_id', $class->id)->get();
+
+    expect($remaining)->toHaveCount(1)
+        ->and($remaining->first()->day)->toBe('Monday')
+        ->and($remaining->first()->period)->toBe('1st')
+        ->and(Timetable::where('class_id', $class->id)->where('day', 'Tuesday')->exists())->toBeFalse();
+});
+
+test('a tenant admin can save a timetable and read it back', function () {
+    [, $teacher, $class, $subject] = classroomTeacher();
+
+    $admin = User::factory()->create(['role' => 'admin']);
+
+    Sanctum::actingAs($admin);
 
     $this->postJson('/api/timetable', [
         'class_id' => $class->id,
@@ -113,7 +218,10 @@ test('a teacher can save a timetable for a class they teach', function () {
                 'subject_id' => $subject->id,
             ],
         ],
-    ])->assertOk();
+    ])->assertOk()
+        ->assertJsonCount(1, 'timetable')
+        ->assertJsonPath('timetable.0.subject_id', $subject->id)
+        ->assertJsonPath('timetable.0.teacher_id', $teacher->id);
 
     $this->getJson("/api/timetable/class/{$class->id}")
         ->assertOk()

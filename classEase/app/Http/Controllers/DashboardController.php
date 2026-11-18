@@ -44,13 +44,8 @@ class DashboardController extends Controller
                     ->values();
             }
 
-            $announcementsQuery->where(function ($query) use ($classIds) {
-                $query->whereNull('class_id');
-                if ($classIds->isNotEmpty()) {
-                    $query->orWhereIn('class_id', $classIds->toArray());
-                }
-            });
-
+            // Teachers see every announcement in their tenant; homework
+            // visibility stays limited to their assigned classes.
             $homeworksQuery->where(function ($query) use ($classIds, $teacher) {
                 if ($classIds->isNotEmpty()) {
                     $query->whereIn('class_id', $classIds->toArray());
