@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\Scopes\TenantScope;
+use App\Models\Teacher;
 use App\Models\Tenant;
 use App\Models\User;
 use App\Tenant\TenantContext;
@@ -53,6 +54,7 @@ class AuthController extends Controller
         return response()->json([
             'message' => 'Registration successful',
             'user' => $user,
+            ...$this->teacherCapability($user),
             'token' => $token,
         ], 201);
     }
@@ -84,6 +86,7 @@ class AuthController extends Controller
         return response()->json([
             'message' => 'Login successful',
             'user' => $user,
+            ...$this->teacherCapability($user),
             'token' => $token,
         ]);
     }
@@ -93,9 +96,52 @@ class AuthController extends Controller
      */
     public function me(Request $request): JsonResponse
     {
+        $user = $request->user()->load('tenant');
+
         return response()->json([
-            'user' => $request->user()->load('tenant'),
+            'user' => $user,
+            ...$this->teacherCapability($user),
         ]);
+    }
+
+    /**
+     * Resolve the authenticated user's active Teacher capability.
+     *
+     * Login has no bound TenantContext, so the profile is queried with
+     * an explicit tenant boundary rather than through the relationship.
+     */
+    private function teacherCapability(User $user): array
+    {
+        if (! in_array($user->role, ['admin', 'teacher'], true) || $user->tenant_id === null) {
+            return [
+                'teacher_capability' => false,
+                'teacher' => null,
+            ];
+        }
+
+        $teacher = Teacher::withoutGlobalScope(TenantScope::class)
+            ->where('user_id', $user->id)
+            ->where('tenant_id', $user->tenant_id)
+            ->first();
+
+        if ($teacher === null) {
+            return [
+                'teacher_capability' => false,
+                'teacher' => null,
+            ];
+        }
+
+        return [
+            'teacher_capability' => true,
+            'teacher' => [
+                'id' => $teacher->id,
+                'first_name' => $teacher->first_name,
+                'middle_name' => $teacher->middle_name,
+                'surname' => $teacher->surname,
+                'contact' => $teacher->contact,
+                'designation' => $teacher->designation,
+            ],
+        ];
     }
 
     /**

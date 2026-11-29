@@ -1,10 +1,21 @@
 export type Role = 'management' | 'teacher' | 'student' | 'platform';
 
+export interface AuthTeacher {
+  id: number;
+  first_name: string;
+  middle_name: string | null;
+  surname: string;
+  contact: string;
+  designation: string;
+}
+
 export interface User {
   id: number;
   name: string;
   email: string;
   role: Role;
+  teacher_capability: boolean;
+  teacher: AuthTeacher | null;
 }
 
 // ── Platform (institution management) ───────────────────────────

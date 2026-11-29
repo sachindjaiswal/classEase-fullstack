@@ -7,7 +7,7 @@ import {
     useState,
     type ReactNode,
 } from 'react';
-import type { Role, User } from '@/types';
+import type { AuthTeacher, Role, User } from '@/types';
 import api from '@/api/axios';
 
 interface AuthContextValue {
@@ -38,6 +38,23 @@ function mapRole(backendRole: string): Role | null {
     return null;
 }
 
+function buildUser(
+    bUser: { id: number; name: string; email: string; role: string },
+    teacher_capability: boolean,
+    teacher: AuthTeacher | null,
+): User | null {
+    const role = mapRole(bUser.role);
+    if (!role) return null;
+    return {
+        id: bUser.id,
+        name: bUser.name,
+        email: bUser.email,
+        role,
+        teacher_capability,
+        teacher,
+    };
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
     const [user, setUser] = useState<User | null>(null);
     const [loading, setLoading] = useState(true);
@@ -50,10 +67,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
         api.get('/me')
             .then((res) => {
-                const bUser = res.data.user;
-                const role = mapRole(bUser.role);
-                if (role) {
-                    setUser({ id: bUser.id, name: bUser.name, email: bUser.email, role });
+                const { user: bUser, teacher_capability, teacher } = res.data;
+                const mapped = buildUser(bUser, teacher_capability, teacher);
+                if (mapped) {
+                    setUser(mapped);
                 } else {
                     localStorage.removeItem('authToken');
                 }
@@ -66,11 +83,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     const login = useCallback(async (email: string, password: string) => {
         const res = await api.post('/login', { email, password });
-        const { user: bUser, token } = res.data;
+        const { user: bUser, token, teacher_capability, teacher } = res.data;
         localStorage.setItem('authToken', token);
-        const role = mapRole(bUser.role);
-        if (!role) throw new Error('Unknown user role');
-        setUser({ id: bUser.id, name: bUser.name, email: bUser.email, role });
+        const mapped = buildUser(bUser, teacher_capability, teacher);
+        if (!mapped) throw new Error('Unknown user role');
+        setUser(mapped);
     }, []);
 
     const register = useCallback(
@@ -88,11 +105,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                 password_confirmation,
                 tenant_slug,
             });
-            const { user: bUser, token } = res.data;
+            const { user: bUser, token, teacher_capability, teacher } = res.data;
             localStorage.setItem('authToken', token);
-            const mappedRole = mapRole(bUser.role);
-            if (!mappedRole) throw new Error('Unknown user role');
-            setUser({ id: bUser.id, name: bUser.name, email: bUser.email, role: mappedRole });
+            const mapped = buildUser(bUser, teacher_capability, teacher);
+            if (!mapped) throw new Error('Unknown user role');
+            setUser(mapped);
         },
         [],
     );
