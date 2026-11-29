@@ -1899,3 +1899,348 @@ No changes to `routes/api.php`, migrations, `app/Models/Timetable.php`, the admi
 
 - Final read-only review found no blocking defect; authorization, integrity, and replacement behavior match the approved rules.
 - No files were staged or committed; HEAD remains `0f53641`, and the three unrelated user deletions remain untouched and unstaged.
+
+## Tenant Suspension — Phase 1: Database and Model Foundation (2026-11-20)
+
+Starting checkpoint: `e0dfd9b` (unchanged). Phase 1 added only the persistence foundation for manual institution suspension. No endpoints, middleware, auth changes, frontend changes, subscription logic, or automatic suspension were added.
+
+### Database
+
+- New additive migration `2026_11_20_000001_add_suspended_at_to_tenants_table.php` adds `suspended_at TIMESTAMP NULL` plus index `tenants_suspended_at_index` to `tenants`.
+- `deleted_at` remains exclusively for existing soft-delete behaviour; suspension is separate. Null `suspended_at` = active, non-null = suspended.
+- `down()` drops only the index and the new column. No existing columns, tenant rows, users, or tokens were modified.
+- Target verified before migrating: Docker `app` container resolves to MySQL (`database.default=mysql`, host `mysql`, database `classease`); `migrate:status` showed all prior migrations applied. `migrate --pretend` showed only the additive `ALTER TABLE tenants ADD suspended_at ...` and index. No destructive commands were run.
+
+### Model
+
+- `app/Models/Tenant.php`: added `suspended_at => datetime` cast, `isSuspended(): bool`, and `scopeActive`/`scopeSuspended` query scopes (existing `Builder`/`void` scope convention).
+- `$fillable`, `$hidden`, relationships, and `SoftDeletes` were left unchanged; `suspended_at` is intentionally not mass-assignable.
+
+### Verification
+
+- Post-migration: column and index present; `tenants` count 2 (0 trashed), `users` count 13 (0 trashed), 0 suspended rows — identical to pre-migration counts.
+- `TenancyTest`: **19 passed / 62 assertions** (soft-delete isolation unaffected).
+- Full backend suite: **180 passed / 614 assertions**, 0 failures, 0 skipped.
+- Laravel Pint: **PASS** on both touched PHP files.
+- PHPUnit isolation untouched (`phpunit.xml` forced SQLite `:memory:`, `tests/TestCase.php` guards intact); tests ran only against the in-memory test database.
+
+### Git
+
+- Two files added/modified: the new migration and `app/Models/Tenant.php`; journal appended. Nothing staged or committed; the three blackbook deletions remain untouched and unstaged. HEAD remains `e0dfd9b`.
+
+## Tenant Suspension — Phase 2A: Backend Enforcement and Tests (2026-11-20)
+
+Starting checkpoint: `e0dfd9b` (unchanged). Phase 2A adds manual suspend/reactivate endpoints, runtime enforcement, login blocking, signup exclusion, and focused tests. No frontend, subscription, billing, token revocation, or automatic suspension was added.
+
+### Implementation
+
+- `routes/api.php`: added platform-only `POST /api/platform/tenants/{id}/suspend` and `POST /api/platform/tenants/{id}/reactivate` inside the existing `role:platform_admin` group. Existing delete/update routes are unchanged.
+- `TenantController`: added idempotent `suspend()` and `reactivate()` using `Tenant::findOrFail()` (unknown tenant = 404). Both return `message`, `tenant`, and `is_suspended`; they use `forceFill` so `suspended_at` stays non-mass-assignable. Neither method touches users, records, tokens, or `deleted_at`.
+- `TenantController::signupList()`: now filters `->active()`, so suspended tenants are hidden from signup availability alongside soft-deleted tenants.
+- `ResolveTenant`: after the platform-admin bypass and the existing soft-delete check, a non-null `suspended_at` returns HTTP 403 with `code` exactly `tenant_suspended` and message `Your institution has been suspended.` Platform Admin remains unaffected.
+- `AuthController::login`: rejects non-platform users whose non-trashed tenant is suspended with HTTP 403 `tenant_suspended` before issuing a token.
+- `AuthController::register`: tenant slug validation and lookup now require `suspended_at` to be null, so registration against a suspended institution fails validation.
+- Suspension leaves Sanctum tokens intact. Previously issued tokens are blocked during suspension and work again after reactivation if still unexpired.
+
+### Tests
+
+- New `tests/Feature/TenantSuspensionTest.php` covers suspend/reactivate success, tenant-role denial, blocked existing tokens for admin/teacher/student, login rejection without token issuance, platform-admin continuity, token restoration after reactivation, idempotent repeated calls, signup exclusion, unchanged soft-delete behavior, 404 for unknown tenants, and preservation of users/classes/tokens/`deleted_at`.
+- Test-only diagnosis: Pest's global `beforeEach` binds `test-school` before Sanctum resolves the token. The new suite clears `TenantContext` in its own `beforeEach`; token-switching tests also call `auth()->forgetGuards()` between requests. `tests/Pest.php`, `tests/TestCase.php`, and `phpunit.xml` were not modified.
+- `TenantSuspensionTest`: **16 passed / 73 assertions**.
+- Full backend suite: **196 passed / 687 assertions**, 0 failures, 0 skipped.
+- Laravel Pint: **PASS** on all touched PHP files.
+
+### Git
+
+- Phase 2A touched `AuthController.php`, `TenantController.php`, `ResolveTenant.php`, `Tenant.php`, `routes/api.php`, the new migration (Phase 1), the new test file, and this journal. Nothing staged or committed; HEAD remains `e0dfd9b`. The three blackbook deletions remain untouched and unstaged.
+
+## Tenant Suspension — Phase 2B: Frontend Management (2026-11-20)
+
+Starting checkpoint: `e0dfd9b` (unchanged). Phase 2B added Platform Admin tenant status display and suspend/reactivate controls, plus explicit handling of `tenant_suspended` for tenant users. No backend files, database commands, subscription logic, billing, or token revocation were added.
+
+### Backend contract inspected
+
+- `GET /api/platform/tenants` serializes each tenant with `id`, `name`, `slug`, `suspended_at`, plus `users_count`, `admins_count`, and `admins`; `suspended_at` is null for active tenants.
+- `POST /api/platform/tenants/{id}/suspend` and `.../reactivate` return `message`, `tenant` (including `suspended_at`), and `is_suspended`.
+- Suspended tenant users receive HTTP 403 with JSON `code: tenant_suspended`; ordinary 403s do not carry that code. Platform Admin bypasses the check.
+
+### Frontend changes
+
+- `client/src/types/index.ts`: added `Tenant.suspended_at: string | null` and `TenantSuspensionResponse` matching the actual action response.
+- `client/src/api/platform.ts`: added typed `suspendTenant()` and `reactivateTenant()` methods using the existing Axios instance.
+- `client/src/pages/platform/InstitutionList.tsx`: added Active/Suspended status badges; active tenants show an amber Suspend action, suspended tenants show a green Reactivate action. Both confirm with the institution name, explain the access/data effects, disable status actions while a request is pending, show inline success/error feedback, and merge the returned `suspended_at` into the current row instead of refetching.
+- `client/src/pages/platform/Dashboard.tsx`: the Institutions card now shows active/suspended counts, and the recent-institutions table includes status badges.
+- `client/src/api/axios.ts`: detects only HTTP 403 + `code: tenant_suspended`, removes the local auth token, stores a one-time notice in `sessionStorage`, and redirects to `/login`. A module guard prevents repeated handling from multiple failed requests. Ordinary 403s and the existing 401 flow are unchanged; backend tokens are not revoked.
+- `client/src/pages/auth/Login.tsx`: consumes and removes the one-time suspension notice after redirect and displays it as an alert. Normal login errors still display through existing behavior.
+
+### Verification
+
+- No frontend test runner, test files, or ESLint configuration exist in this project; no frontend tests or lint command were available to run.
+- `npm run build` inside the existing `client` container passed (`tsc -b && vite build`); Vite emitted existing config (`__dirname`) and chunk-size warnings only.
+- Backend contract was checked read-only against `Tenant::first()->toJson()`, confirming `suspended_at` is returned.
+- Browser-level manual checks remain for suspend/reactivate actions, post-refresh status, and the suspended-user redirect notice; no browser automation is configured.
+
+### Git
+
+- Phase 2B modified six tracked frontend files: `api/axios.ts`, `api/platform.ts`, `pages/auth/Login.tsx`, `pages/platform/Dashboard.tsx`, `pages/platform/InstitutionList.tsx`, and `types/index.ts`; this journal was appended. Nothing staged or committed; HEAD remains `e0dfd9b`. Backend files, PHPUnit isolation safeguards, and the three blackbook deletions remain untouched.
+
+## Subscription Management — Phase 3B: Database and Model Foundation (2026-11-24)
+
+Starting checkpoint: `e0dfd9b` (unchanged). Phase 3B added only the persistence foundation for subscription dates. No API endpoints, controller logic, frontend, billing, reminders, automatic expiry, suspension changes, or token revocation were added.
+
+### Database
+
+- New additive migration `2026_11_20_000002_add_subscription_dates_to_tenants_table.php` adds nullable `subscription_renewed_at DATE NULL` and `subscription_expires_at DATE NULL` to `tenants`. No index, default, or backfill was added.
+- `down()` drops only the two new columns. No existing columns, tenant rows, users, or tokens were modified.
+- The migration was applied only after confirming the target Docker app container resolves to MySQL host `mysql`, database `classease`, and that all prior migrations were applied. No destructive commands were run.
+- Subscription dates are intentionally separate from `suspended_at`. An expired date is informational only and does not suspend or block a tenant.
+
+### Model
+
+- `app/Models/Tenant.php`: added `subscription_renewed_at => date` and `subscription_expires_at => date` casts. `$fillable` remains limited to `name` and `slug`; both subscription fields are intentionally non-mass-assignable and are written server-side with `forceFill()`.
+- No relationships, query scopes, observer, scheduler, or automatic expiry logic were added.
+
+### Verification
+
+- Post-migration schema contained both nullable DATE columns with no index; existing tenant rows had both fields NULL.
+- Counts before and after migration were identical: 2 tenants (0 trashed) and 13 users (0 trashed).
+- `TenancyTest`: **19 passed / 62 assertions**. Full backend suite: **196 passed / 687 assertions**, 0 failures, 0 skipped.
+- Laravel Pint: **PASS** on the migration and model.
+- PHPUnit isolation remained intact (`phpunit.xml` forced SQLite `:memory:`, `tests/TestCase.php` guards unchanged); no MySQL connection was opened by tests.
+
+### Git
+
+- Phase 3B added the migration and modified `app/Models/Tenant.php`; this journal was appended. Nothing staged or committed; HEAD remains `e0dfd9b`. The three blackbook deletions remain untouched and unstaged.
+
+## Subscription Management — Phase 3C: Backend API and Tests (2026-11-24)
+
+Starting checkpoint: `e0dfd9b` (unchanged). Phase 3C adds the Platform Admin subscription-management API, optional expiry during tenant creation, and focused tests. No frontend subscription UI, payment gateway, reminders, scheduler, observer, automatic suspension, or token revocation was added.
+
+### Implementation
+
+- `routes/api.php`: added `PUT /api/platform/tenants/{id}/subscription` inside the existing `role:platform_admin` group. Existing routes are unchanged.
+- `TenantController::updateSubscription()`: resolves the tenant with `findOrFail()` (unknown or soft-deleted = 404), requires `subscription_expires_at` as `date` + `date_format:Y-m-d`, updates both dates atomically in a transaction, and returns `{ message: "Subscription updated", tenant }`.
+- `TenantController::applySubscriptionDates()`: private helper using `forceFill()`; always sets `subscription_renewed_at` to `today()->toDateString()` and stores the validated expiry. A client-supplied renewal date is ignored. Past expiry dates are accepted.
+- `TenantController::store()`: accepts optional, nullable `subscription_expires_at` (`sometimes`, `nullable`, `date`, `date_format:Y-m-d`). When present, both dates are initialized inside the existing tenant-and-admin transaction; when omitted or null, both remain NULL. An invalid value rolls back both the tenant and its initial admin.
+- Renewal never clears `suspended_at`, never revokes tokens, and never changes access. Suspended tenants stay suspended; expired subscriptions remain accessible.
+- No schema change was required. `Tenant::$fillable` remains unchanged; Phase 3B's date casts are used.
+
+### Tests
+
+- New `tests/Feature/TenantSubscriptionTest.php` covers successful set/renewal, server-controlled renewal date, ignored client renewal date, past expiry, admin/teacher/student/guest authorization, invalid formats, missing expiry, creation with/without expiry, creation rollback, suspended-tenant preservation, expired-subscription access, and missing/soft-deleted tenants.
+- The suite clears `TenantContext` in its own `beforeEach` so Sanctum token authentication works for platform admins despite Pest's global tenant binding; framework isolation files were not modified.
+- `TenantSubscriptionTest`: **19 passed / 93 assertions**.
+- `TenantSuspensionTest` + `TenancyTest`: **35 passed / 135 assertions**, confirming suspension and tenant isolation remain intact.
+- Full backend suite after Phase 3C: **215 passed / 780 assertions**, 0 failures, 0 skipped.
+- Laravel Pint: **PASS** on all five touched PHP files.
+
+### Verification and data environment
+
+- `git diff --check` passed. PHPUnit isolation files (`phpunit.xml`, `tests/TestCase.php`, `tests/Pest.php`) are unchanged; tests ran on in-memory SQLite only.
+- No database write, migration, or destructive command was performed in Phase 3C.
+- A real browser session separate from this work created tenant `src` (“S.R. Classes”) and its admin at 2026-11-24 10:10:50 UTC. The nginx log shows `POST /api/platform/tenants` from `/platform/institutions/new`; this was not caused by tests or by the implementation commands. It was left untouched. MySQL therefore held 3 tenants and 14 users at final inspection, with all subscription fields NULL.
+- No subscription field is mass-assignable; no existing suspension, authentication, token, or tenant-isolation behavior was changed.
+
+### Git
+
+- Phase 3C modified `app/Http/Controllers/TenantController.php` and `routes/api.php`, added `tests/Feature/TenantSubscriptionTest.php`, and appended this journal. Nothing staged or committed; HEAD remains `e0dfd9b`. PHPUnit isolation safeguards and the three blackbook deletions remain untouched and unstaged.
+
+### Next phase (not started)
+
+- Phase 3D frontend subscription management UI. Do not begin until explicitly approved.
+
+## Subscription Management — Phase 3D: Frontend Subscription Data Layer (2026-11-24)
+
+Starting checkpoint: `e0dfd9b` (unchanged). Phase 3D added only frontend types, API integration, and shared subscription date/status utilities. No visible subscription UI, backend code, migrations, database writes, or authentication/suspension behavior was changed.
+
+### Tenant types
+
+- `client/src/types/index.ts`: `Tenant` now includes `subscription_renewed_at: string | null` and `subscription_expires_at: string | null`, alongside the existing nullable `suspended_at` field.
+- The type follows the actual Laravel serialization: date casts are returned as ISO datetime strings at UTC midnight (for example `2026-11-24T00:00:00.000000Z`), represented in TypeScript as `string | null`. No JavaScript `Date` objects are used in raw API response types.
+- Existing tenant fields and the single shared `Tenant` interface were preserved; no duplicate tenant interface was introduced.
+
+### Platform API integration
+
+- `client/src/api/platform.ts`: added `updateTenantSubscription(id, expiresAt)`.
+- Endpoint: `PUT /api/platform/tenants/{id}/subscription`, using the existing authenticated Axios instance and existing error handling.
+- Request body contains only `{ subscription_expires_at: expiresAt }`; the frontend does not send, calculate, or duplicate `subscription_renewed_at`.
+- Response typing follows the existing platform method convention: `{ message: string; tenant: Tenant }`.
+- No payment, billing, or duplicate tenant API module was added.
+
+### Shared subscription utility
+
+- Added `client/src/utils/subscription.ts`. No shared utility folder existed, so this new folder holds the reusable subscription data-layer helper rather than page-specific logic.
+- Exported `SubscriptionDisplayStatus`: `not_set`, `normal`, `expiring_soon`, `urgent`, `expired`, or `invalid`.
+- `getSubscriptionDaysRemaining(expiresAt, today?)` returns the whole-day difference, or `null` for a null/invalid expiry or invalid comparison date.
+- `getSubscriptionStatus(expiresAt, today?)` applies these exact display thresholds:
+  - Null expiry: `not_set`.
+  - Invalid expiry: `invalid` (not silently expired).
+  - Expiry before today: `expired`.
+  - 0–7 days remaining: `urgent`.
+  - 8–30 days remaining: `expiring_soon`.
+  - More than 30 days remaining: `normal`.
+- `formatSubscriptionDate(expiresAt)` optionally formats a valid date using UTC; it returns `null` for null or invalid input.
+- Status is derived at read time and is not persisted.
+
+### Date-only and timezone handling
+
+- `YYYY-MM-DD` is parsed as a calendar date, not as a local timestamp. Laravel’s ISO serialization is handled by reading its leading calendar-date portion.
+- Calendar dates are validated by constructing a UTC date and checking that year, month, and day survive; impossible dates such as `2026-02-30` are rejected.
+- Day differences use UTC-based day numbers, so DST transitions do not create fractional-day or off-by-one results.
+- The current date uses local calendar components only when a `Date` is supplied/defaulted; parsed API date strings are never passed through local time getters.
+- No date library was introduced.
+
+### Verification
+
+- Frontend test runner/ESLint remain absent; no framework was added.
+- A temporary non-committed Node probe exercised null, today, yesterday, tomorrow, 7, 8, 30, and 31 days, Laravel ISO input, invalid strings, an impossible date, local `Date` input, and formatting. All 15 checks passed under UTC, `America/Los_Angeles`, and `Pacific/Kiritimati`.
+- Three additional DST/year-boundary checks passed (`2026-03-07 → 2026-03-09`, `2026-10-31 → 2026-11-02`, `2026-12-31 → 2027-01-01`).
+- Temporary probe files were removed.
+- `npm run build` passed (`tsc -b && vite build`). Only the pre-existing Vite `__dirname` config-loader warning and the existing >500 kB chunk-size warning were emitted.
+- `git diff --check` passed; no visible UI or backend files were changed in this phase.
+
+### Data environment
+
+- A separate real browser session soft-deleted `S.R. Classes` (`src`) with `DELETE /api/platform/tenants/4` at 2026-11-24 10:31:22 UTC, after its earlier creation. Phase 3D did not perform this action or modify the tenant; its subscription and suspension values remain NULL. No database writes or migrations were run by Phase 3D.
+
+### Git and deferred work
+
+- Phase 3D modified `client/src/types/index.ts` and `client/src/api/platform.ts`, added `client/src/utils/subscription.ts`, and appended this journal. Nothing staged or committed; HEAD remains `e0dfd9b`. The three blackbook deletions and prior uncommitted phases remain untouched.
+- Deferred: subscription table columns, dashboard statistics, forms/modals, renewal buttons, confirmation dialogs, and all other visible subscription UI. Phase 3D is data-layer work only; Phase 3E has not started.
+
+## Subscription Management — Phase 3E: Frontend Read-Only UI (2026-11-24)
+
+Starting checkpoint: `e0dfd9b` (unchanged). Phase 3E added read-only subscription visibility to the Platform Admin institution list and dashboard. No editing, renewal, forms, modals, date pickers, subscription update calls, backend changes, migrations, or database writes were introduced.
+
+### Institution list
+
+- `client/src/pages/platform/InstitutionList.tsx`: added a `Subscription` column between tenant status and users. The existing tenant-status heading is now `Tenant status`, keeping suspension visually and structurally separate from subscription state.
+- Each row shows a subscription status badge, the last renewed/purchase date, and the expiry date. Dates use the Phase 3D `formatSubscriptionDate()` helper; null or unformattable dates display an em dash.
+- Status labels: `Not set`, `Normal`, `Expiring soon`, `Urgent`, `Expired`, and `Invalid date`.
+- Badge mapping uses the existing `StatusBadge`: not set/invalid = neutral, normal = success, expiring soon = warning, urgent/expired = danger. The separate column and labels prevent subscription expiry from being confused with tenant suspension.
+- Existing institution name, active/suspended badge, user/admin metadata, suspend/reactivate actions, admin deletion, edit, and tenant delete behavior were preserved. The table remains horizontally scrollable on narrow screens.
+
+### Dashboard summary
+
+- `client/src/pages/platform/Dashboard.tsx`: `computeStats()` now derives subscription counts from the same `getTenants()` result already used by the dashboard. No new endpoint or duplicated state was added.
+- One `today` value is passed to `getSubscriptionStatus()` for every tenant, so each tenant is counted in exactly one category.
+- Added a `Subscriptions` section with count cards for Normal, Expiring soon, Urgent, Expired, and Not set. The existing institution/user/admin metrics, active/suspended detail, and recent-institutions table remain intact.
+- Invalid dates are counted internally as `invalid`, excluded from the five requested cards, and called out separately when present (`Invalid expiry dates: N (excluded from these counts)`). They are never counted as Expired.
+- Existing API soft-delete behavior excludes soft-deleted tenants; no client-side soft-delete filtering or endpoint change was added.
+
+### Utility reuse and date handling
+
+- Reused `getSubscriptionStatus()` and `formatSubscriptionDate()` from `client/src/utils/subscription.ts`; no subscription date/status logic was duplicated.
+- Null expiry maps to `not_set` and displays as `Not set`. Invalid expiry maps to `invalid` and displays as `Invalid date`, not `Expired`.
+- The utility’s UTC calendar-day arithmetic remains the sole source of status classification. No date-only string is converted through local timestamp parsing.
+
+### Data and verification
+
+- Read-only verification confirmed the platform tenant query returns `subscription_renewed_at` and `subscription_expires_at` in the model payload, alongside `suspended_at`, counts, and admins. The TypeScript `Tenant` type matches this shape.
+- Current API-visible data contains 2 tenants, both with NULL expiry dates, so the expected dashboard result is `Not set = 2` and all other subscription cards `0`. The externally soft-deleted `S.R. Classes` tenant remains excluded by the API and was not restored or modified.
+- `npm run build` passed (`tsc -b && vite build`, 755 modules transformed). Only the pre-existing Vite `__dirname` config-loader warning and the existing >500 kB chunk-size warning were emitted.
+- `git diff --check` passed. No backend files, migrations, database records, PHPUnit safeguards, suspension behavior, or authentication behavior were modified.
+- Manual browser verification was not performed: no frontend test runner or browser automation is configured, and no login token or database write was created merely to enable a headless session.
+
+### Files and deferred work
+
+- Phase 3E modified `client/src/pages/platform/InstitutionList.tsx` and `client/src/pages/platform/Dashboard.tsx`, and appended this journal. No files were created.
+- Deferred to Phase 3F: subscription editing, renewal controls, forms/modals, confirmation dialogs, date pickers, and subscription update calls. The existing `updateTenantSubscription()` API method remains unused in the UI.
+- Nothing staged or committed; HEAD remains `e0dfd9b`; all prior uncommitted work and the three blackbook deletions remain preserved.
+
+## Subscription Management — Phase 3F: Frontend Subscription Editing (2026-11-24)
+
+Starting checkpoint: `e0dfd9b` (unchanged). Phase 3F adds the Platform Admin UI for setting or renewing a tenant subscription expiry date. It reuses the Phase 3C API and Phase 3D data layer. No backend, migration, database, authentication, suspension, payment, or deletion behavior was changed.
+
+### Institution list editing
+
+- `client/src/pages/platform/InstitutionList.tsx`: added `Set subscription` when a tenant has no expiry and `Update subscription` otherwise. The action opens an in-page dialog for that tenant.
+- The dialog initializes the native date input from the existing expiry date’s leading `YYYY-MM-DD` calendar date. Null or invalid existing values start empty. No date-picker dependency was added.
+- Saving calls the existing `updateTenantSubscription(id, expiry)` API, which sends only `subscription_expires_at`; the backend continues to set `subscription_renewed_at` to the server’s current date.
+- Validation rejects an empty value, non-`YYYY-MM-DD` input, and impossible calendar dates using the shared Phase 3D utility. Backend validation messages are displayed inline when available.
+- Past expiry dates remain allowed. The dialog shows an inline warning and uses an explicit confirmation before saving, stating that the subscription will display as Expired but the tenant will NOT be automatically suspended and its current suspension status will not change.
+- The dialog shows the current expiry, current subscription status, and last renewed date. It explicitly states that subscription status is separate from the institution’s Active/Suspended status.
+- While saving, the date input and buttons are disabled; a ref-based duplicate-submit guard blocks repeated submissions. Failed saves keep the dialog open and preserve the entered date for correction.
+- On success, only `subscription_renewed_at` and `subscription_expires_at` from the returned tenant are merged into the existing row. Counts, admins, and `suspended_at` are preserved, and the page is not fully reloaded.
+- A success message confirms the updated expiry/status and that tenant suspension status is unchanged. Existing suspend/reactivate, admin deletion, edit, tenant deletion, table columns, and dashboard behavior remain intact.
+
+### Accessibility and behavior
+
+- The dialog uses `role="dialog"`, `aria-modal="true"`, an associated title, labelled controls, and `aria-invalid`/`aria-describedby` for validation.
+- Focus moves to the date input on open, Tab is trapped within the dialog, Escape closes it when not saving, and focus returns to the previously active element on close.
+- Backdrop clicks close the dialog only when not saving; body scroll is locked while it is open.
+- Closing is not allowed through Escape/backdrop during an in-flight save. There is no full-page reload and no optimistic update before the server responds.
+
+### Reuse and scope
+
+- Reused `updateTenantSubscription()` from `client/src/api/platform.ts`, plus `getSubscriptionStatus()` and `formatSubscriptionDate()` from `client/src/utils/subscription.ts`. No duplicate subscription status/date logic or API client was added.
+- Reused the existing `Button`, `StatusBadge`, and form/input styling. No new dependency, state library, modal library, or date library was added.
+- No backend files, routes, controllers, migrations, models, PHPUnit safeguards, database records, or deletion/permanent-delete behavior were modified.
+- No tenant is suspended, reactivated, deleted, or otherwise access-controlled by subscription expiry. The existing `S.R. Classes` soft-deleted tenant was not restored or modified.
+
+### Verification
+
+- `npm run build` passed (`tsc -b && vite build`, 755 modules transformed). Only the pre-existing Vite `__dirname` config-loader warning and the existing >500 kB chunk-size warning were emitted.
+- `git diff --check` passed. No backend tests were run because no backend code changed in this phase.
+- No frontend test runner or ESLint configuration exists; no frontend tests or lint command were available.
+- Manual browser verification was not performed: no browser automation/login-token harness is configured, and no login token or database write was created merely to enable a headless session.
+- No database writes, migrations, or destructive commands were run by Phase 3F. The database remains at 3 tenants total, 2 API-visible tenants, and 14 users; `S.R. Classes` remains externally soft-deleted and its subscription/suspension values remain NULL.
+
+### Git and deferred work
+
+- Phase 3F modified `client/src/pages/platform/InstitutionList.tsx` and appended this journal. No files were created. Nothing staged or committed; HEAD remains `e0dfd9b`; prior uncommitted phases and the three blackbook deletions remain preserved.
+- Deferred: permanent tenant deletion and the broader deletion audit. Phase 3F stops at subscription editing/renewal UI.
+
+
+## Phase 3G Task 4E-B — Correct-Role Verification (2026-11-25)
+
+- Completed Laravel APP_KEY rotation with local-only root `.env` storage and required Compose interpolation; no key value was recorded in tracked files.
+- Resolved the stale Nginx Docker DNS upstream by gracefully reloading Nginx; no container, Docker network, or Nginx configuration change was made.
+- Verified application health (`/up` HTTP 200), frontend root (HTTP 200), and APP_KEY consistency across app and queue.
+- Re-ran the authentication smoke test with the seeded institution admin account (backend role `admin`): login 200, `/api/me` 200, `/api/dashboard/stats` 200, logout 200.
+- Confirmed the earlier `/api/dashboard/stats` HTTP 403 was expected role enforcement against a `platform_admin` account, not an authorization defect. No authorization rules were weakened or changed.
+- All six container IDs remained unchanged; no application files, database records, roles, tokens, APP_KEY values, or `.env` files were modified. Nothing was staged or committed.
+
+## Phase 3G Task 5B — MySQL Credential Rotation (2026-11-28)
+
+- Rotated the MySQL root and Laravel application credentials; the old root and application passwords no longer authenticate.
+- Removed `root@%` and kept local socket administration through `root@localhost`.
+- Reduced `classease@%` to database-level `SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, REFERENCES, CREATE TEMPORARY TABLES, LOCK TABLES` on `classease.*`; no global privileges or `GRANT OPTION`.
+- Hardened `docker/mysql/init.sql` so future fresh-volume initialization applies the same least-privilege grants after the official entrypoint creates the application user. The current database was not reinitialized.
+- Recreated only MySQL, app, and queue. The existing `classease-fullstack_mysql-data` volume, Redis volume, localhost-only port bindings, and all other services were preserved.
+- Reloaded Nginx gracefully after the app recreation to clear its stale cached upstream; no Nginx configuration or container change was made.
+- Verified MySQL health and the existing `classease` database, app and queue PDO connectivity, `/up` HTTP 200, frontend root HTTP 200, institution-admin login 200, `/api/me` 200, `/api/dashboard/stats` 200, logout 200, and token invalidation after logout.
+- APP_KEY remains unchanged and consistent across app and queue. The local root `.env` remains mode 0600 and ignored; no credential values were recorded.
+- No files were staged or committed.
+
+
+## Phase 3G Task 6B — Redis Authentication (2026-11-28)
+
+- Enabled Redis password authentication using the default ACL user and `requirepass`.
+- Generated a strong Redis password and stored it only in the local-only root `.env`; existing APP_KEY and MySQL credentials were preserved.
+- Updated Compose to pass `REDIS_PASSWORD` to Redis, app, and queue, with an authenticated `REDISCLI_AUTH` healthcheck.
+- Redis starts through a restrictive temporary in-container config file; the password is not present in process arguments or the persistent volume.
+- Recreated only Redis, then app and queue; verified authenticated access, unauthenticated rejection, and default/cache/session/queue Redis connectivity.
+- Preserved the existing external Redis volume and removed the transient smoke-test session key; keyspace returned to empty.
+- Verified `/up`, frontend, institution-admin login/`/api/me`/`/api/dashboard/stats`/logout, APP_KEY consistency, and all six container health states.
+- No credentials were recorded.
+
+
+## Phase 3G Task 8B — Docker Resource Limits and Log Rotation (2026-11-28)
+- Added a shared Compose logging anchor using `json-file` with `max-size: "10m"` and `max-file: "3"`, applied to all six services.
+- Applied conservative service-level limits: app 512m/1.0 CPU/128 PIDs; queue 512m/0.5 CPU/64 PIDs; mysql 2g/2.0 CPU/256 PIDs; redis 256m/0.5 CPU/64 PIDs; nginx 256m/0.5 CPU/128 PIDs; client 1g/1.0 CPU/256 PIDs. No limits were intentionally omitted.
+- Recreated only mysql and redis first, then app and queue, then nginx and client, using `--no-deps --force-recreate`; all volumes and localhost-only ports were preserved.
+- Verified all six services running, app/mysql/redis healthy, queue worker active, `/up` 200, frontend root 200, no OOM kills or restarts, and no relevant error patterns in recent logs.
+- Verified MySQL 22 tables, `root@%` absent, least-privilege app grants unchanged, Redis `NOAUTH` unauthenticated and `PONG` authenticated, APP_KEY/MySQL/Redis runtime values unchanged by hash comparison, and existing MySQL/Redis volumes still attached.
+- Nginx stale-upstream reload was not needed. Frontend answered 200 after its short Vite readiness delay.
+- No passwords, APP_KEY, tokens, or other secret values were recorded.
+
+
+## Phase 3G Task 8C — Healthchecks and Startup Reliability (2026-11-28)
+- Replaced the app PID-only healthcheck with a PHP `fsockopen` TCP readiness check against PHP-FPM on `127.0.0.1:9000`.
+- Added a queue healthcheck that reads `/proc/1/status` and `/proc/1/cmdline` to confirm the real `artisan queue:work` process is alive and not a zombie; no jobs or Redis writes were used.
+- Replaced the MySQL healthcheck with an authenticated `mysqladmin ping` and `SELECT 1` against the `classease` database using the existing application password via `MYSQL_PWD`; no password appears in command-line arguments.
+- Preserved the Redis authenticated healthcheck, all `depends_on` relationships, Nginx configuration, Task 8B resource limits and log rotation, volumes, localhost-only ports, and all credential/APP_KEY settings.
+- Recreated only mysql, app, and queue in that order with `--no-deps --force-recreate`; Redis, Nginx, and client were not recreated.
+- Verified all six containers running, app/mysql/redis/queue healthy, MySQL 22 tables, Redis authentication intact, app/queue MySQL and Redis connectivity, `/up` 200, frontend 200, no Nginx upstream failures, no OOM kills or restarts, and `git diff --check` passing.
+- No secrets were recorded.
