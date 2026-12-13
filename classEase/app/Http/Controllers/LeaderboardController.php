@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\Concerns\ResolvesAcademicTeacher;
 use App\Models\classes;
 use App\Models\Score;
 use Illuminate\Http\JsonResponse;
@@ -10,6 +11,8 @@ use Illuminate\Support\Collection;
 
 class LeaderboardController extends Controller
 {
+    use ResolvesAcademicTeacher;
+
     public function getLeaderboardByClass(Request $request, int $classId): JsonResponse
     {
         $class = classes::find($classId);
@@ -18,11 +21,21 @@ class LeaderboardController extends Controller
             return response()->json(['message' => 'Class not found'], 404);
         }
 
+        if ($this->isTeacherContext($request) && ! $this->teacherCanAccessClass($request, $classId)) {
+            return response()->json(['message' => 'Not authorized to view this class leaderboard'], 403);
+        }
+
         $exam = $request->string('exam')->toString();
         $semester = $request->string('semester', 'current')->toString();
-        $scores = Score::where('class_id', $classId)
+        $scoresQuery = Score::where('class_id', $classId)
             ->where('semester', $semester)
-            ->when($exam !== '', fn ($query) => $query->where('exam_type', $exam))
+            ->when($exam !== '', fn ($query) => $query->where('exam_type', $exam));
+
+        if ($this->isTeacherContext($request)) {
+            $scoresQuery->whereIn('subject_id', $this->teacherSubjectIds($request, $classId)->all());
+        }
+
+        $scores = $scoresQuery
             ->with('student:id,firstName,middleName,surname')
             ->get(['id', 'student_id', 'marks_obtained', 'total_marks']);
 

@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\Concerns\ResolvesAcademicTeacher;
 use App\Models\classes;
 use App\Models\Score;
 use App\Models\Student;
@@ -12,6 +13,8 @@ use Illuminate\Support\Collection;
 
 class ComparisonController extends Controller
 {
+    use ResolvesAcademicTeacher;
+
     public function bySubject(Request $request, int $classId, int $subjectId): JsonResponse
     {
         $class = classes::find($classId);
@@ -23,6 +26,11 @@ class ComparisonController extends Controller
 
         if (! $subject) {
             return response()->json(['message' => 'Subject not found'], 404);
+        }
+
+        if ($this->isTeacherContext($request)
+            && ((int) $subject->classId !== $classId || ! $this->teacherCanAccessSubject($request, $subjectId))) {
+            return response()->json(['message' => 'Not authorized to view this comparison'], 403);
         }
 
         $exam = $request->string('exam')->toString();
@@ -92,7 +100,8 @@ class ComparisonController extends Controller
             return response()->json(['message' => 'Student not found'], 404);
         }
 
-        if ($this->isStudentForbidden($request, $student)) {
+        if ($this->isStudentForbidden($request, $student)
+            || ! $this->teacherCanAccessStudent($request, $student)) {
             return response()->json(['message' => 'Not authorized to view this student\'s comparison'], 403);
         }
 
@@ -152,7 +161,8 @@ class ComparisonController extends Controller
             return response()->json(['message' => 'Student not found'], 404);
         }
 
-        if ($this->isStudentForbidden($request, $student)) {
+        if ($this->isStudentForbidden($request, $student)
+            || ! $this->teacherCanAccessStudent($request, $student)) {
             return response()->json(['message' => 'Not authorized to view this student\'s progress'], 403);
         }
 
@@ -236,6 +246,12 @@ class ComparisonController extends Controller
         }
 
         if ($this->isStudentForbidden($request, $studentA) && $this->isStudentForbidden($request, $studentB)) {
+            return response()->json(['message' => 'Not authorized to view this comparison'], 403);
+        }
+
+        if ($this->isTeacherContext($request)
+            && (! $this->teacherCanAccessStudent($request, $studentA)
+                || ! $this->teacherCanAccessStudent($request, $studentB))) {
             return response()->json(['message' => 'Not authorized to view this comparison'], 403);
         }
 

@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\Concerns\ResolvesAcademicTeacher;
 use App\Models\Announcement;
 use App\Models\classes;
 use App\Models\Homework;
@@ -13,8 +14,14 @@ use Illuminate\Http\Request;
 
 class DashboardController extends Controller
 {
-    public function getStats(): JsonResponse
+    use ResolvesAcademicTeacher;
+
+    public function getStats(Request $request): JsonResponse
     {
+        if ($this->isTeacherContext($request)) {
+            return response()->json(['message' => 'Dashboard statistics are not available in Teacher mode'], 403);
+        }
+
         return response()->json([
             'teachers' => Teacher::count(),
             'students' => Student::count(),
@@ -31,29 +38,13 @@ class DashboardController extends Controller
         $announcementsQuery = Announcement::with(['class', 'poster:id,name']);
         $homeworksQuery = Homework::with(['class', 'subject', 'teacher:id,first_name,middle_name,surname']);
 
-        if ($role === 'admin') {
-            // Admin sees everything.
-        } elseif ($role === 'teacher') {
-            $teacher = $user->teacher;
-
-            $classIds = collect();
-            if ($teacher) {
-                $classIds = $teacher->classes()->pluck('id')
-                    ->merge($teacher->subjects()->pluck('classId'))
-                    ->unique()
-                    ->values();
-            }
-
+        if ($this->isTeacherContext($request)) {
             // Teachers see every announcement in their tenant; homework
-            // visibility stays limited to their assigned classes.
-            $homeworksQuery->where(function ($query) use ($classIds, $teacher) {
-                if ($classIds->isNotEmpty()) {
-                    $query->whereIn('class_id', $classIds->toArray());
-                }
-                if ($teacher) {
-                    $query->orWhere('assigned_by', $teacher->id);
-                }
-            });
+            // visibility follows the same subject ownership as the
+            // homework endpoints.
+            $homeworksQuery->whereIn('subject_id', $this->teacherSubjectIds($request)->all());
+        } elseif ($role === 'admin') {
+            // Admin sees everything.
         } else {
             $student = $user?->student;
             $classId = $student?->classId;

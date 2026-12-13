@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\Concerns\ResolvesAcademicTeacher;
 use App\Models\Concern;
 use App\Models\Student;
 use Illuminate\Http\JsonResponse;
@@ -9,6 +10,7 @@ use Illuminate\Http\Request;
 
 class ConcernController extends Controller
 {
+    use ResolvesAcademicTeacher;
     public function createConcern(Request $request): JsonResponse
     {
         $student = Student::where('user_id', $request->user()?->id)->first();
@@ -34,11 +36,19 @@ class ConcernController extends Controller
         ], 201);
     }
 
-    public function getConcerns(): JsonResponse
+    public function getConcerns(Request $request): JsonResponse
     {
-        $concerns = Concern::with(['student:id,firstName,surname', 'resolver:id,name'])
-            ->orderBy('created_at', 'desc')
-            ->get();
+        $query = Concern::with(['student:id,firstName,surname', 'resolver:id,name'])
+            ->orderBy('created_at', 'desc');
+
+        if ($this->isTeacherContext($request)) {
+            $query->whereHas('student', fn ($student) => $student->whereIn(
+                'classId',
+                $this->academicTeacher($request)?->authorizedClassIds()->all() ?? []
+            ));
+        }
+
+        $concerns = $query->get();
 
         return response()->json([
             'message' => 'Concerns retrieved successfully',
@@ -54,7 +64,8 @@ class ConcernController extends Controller
             return response()->json(['message' => 'Student not found'], 404);
         }
 
-        if ($this->isStudentForbidden($request, $student)) {
+        if ($this->isStudentForbidden($request, $student)
+            || ! $this->teacherCanAccessStudent($request, $student)) {
             return response()->json(['message' => 'Not authorized to view this student\'s concerns'], 403);
         }
 
@@ -77,7 +88,11 @@ class ConcernController extends Controller
             return response()->json(['message' => 'Concern not found'], 404);
         }
 
-        if ($this->isStudentForbidden($request, $concern->student)) {
+        $student = Student::find($concern->student_id);
+
+        if ($this->isStudentForbidden($request, $student)
+            || $student === null
+            || ! $this->teacherCanAccessStudent($request, $student)) {
             return response()->json(['message' => 'Not authorized to view this concern'], 403);
         }
 
