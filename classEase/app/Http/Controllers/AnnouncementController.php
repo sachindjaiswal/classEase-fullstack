@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\Concerns\ResolvesAcademicTeacher;
 use App\Models\Announcement;
 use App\Models\Student;
 use App\Rules\TenantExists;
@@ -10,6 +11,8 @@ use Illuminate\Http\Request;
 
 class AnnouncementController extends Controller
 {
+    use ResolvesAcademicTeacher;
+
     public function createAnnouncement(Request $request): JsonResponse
     {
         $user = $request->user();
@@ -20,8 +23,8 @@ class AnnouncementController extends Controller
             'description' => 'nullable|string',
         ]);
 
-        if ($user->role === 'teacher') {
-            $teacher = $user->teacher;
+        if ($this->isTeacherContext($request)) {
+            $teacher = $this->academicTeacher($request);
 
             if (! $teacher) {
                 return response()->json([
@@ -29,7 +32,7 @@ class AnnouncementController extends Controller
                 ], 403);
             }
 
-            if ($validated['class_id'] === null) {
+            if (($validated['class_id'] ?? null) === null) {
                 return response()->json([
                     'message' => 'Teachers cannot create general announcements.',
                 ], 403);
@@ -147,8 +150,8 @@ class AnnouncementController extends Controller
 
         $user = $request->user();
 
-        if ($user->role === 'teacher') {
-            $teacher = $user->teacher;
+        if ($this->isTeacherContext($request)) {
+            $teacher = $this->academicTeacher($request);
 
             if (! $teacher || (int) $announcement->posted_by !== (int) $user->id) {
                 return response()->json([
@@ -185,7 +188,7 @@ class AnnouncementController extends Controller
 
         $user = $request->user();
 
-        if ($user->role === 'teacher' && (int) $announcement->posted_by !== (int) $user->id) {
+        if ($this->isTeacherContext($request) && (int) $announcement->posted_by !== (int) $user->id) {
             return response()->json([
                 'message' => 'You can only delete announcements you created.',
             ], 403);
@@ -206,7 +209,7 @@ class AnnouncementController extends Controller
             return response()->json(['message' => 'Student not found'], 404);
         }
 
-        if (! $this->canViewStudent($request, $student)) {
+        if (! $this->teacherCanAccessStudent($request, $student)) {
             return response()->json([
                 'message' => "You are not authorized to view this student's announcements.",
             ], 403);
@@ -224,21 +227,5 @@ class AnnouncementController extends Controller
             'message' => 'Announcements retrieved successfully',
             'announcements' => $announcements,
         ], 200);
-    }
-
-    /**
-     * Existing self-record authorization pattern (mirrors
-     * StudentController::canViewStudent): students may only access their
-     * own Student record; staff roles keep their existing access.
-     */
-    private function canViewStudent(Request $request, Student $student): bool
-    {
-        if ($request->user()?->role !== 'student') {
-            return true;
-        }
-
-        $own = Student::where('user_id', $request->user()->id)->first();
-
-        return $own !== null && $own->id === $student->id;
     }
 }

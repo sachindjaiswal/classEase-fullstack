@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\Concerns\ResolvesAcademicTeacher;
 use App\Models\Student;
 use App\Models\Subject;
 use App\Models\User;
@@ -14,6 +15,8 @@ use Illuminate\Validation\Rule;
 
 class StudentController extends Controller
 {
+    use ResolvesAcademicTeacher;
+
     // Add Student
     public function addStudent(Request $request): JsonResponse
     {
@@ -69,7 +72,7 @@ class StudentController extends Controller
             return response()->json(['message' => 'Student not found'], 404);
         }
 
-        if (! $this->canViewStudent($request, $student)) {
+        if (! $this->teacherCanAccessStudent($request, $student)) {
             return response()->json(['message' => "Not authorized to view this student's profile"], 403);
         }
 
@@ -105,6 +108,10 @@ class StudentController extends Controller
                     'message' => 'Students can only view their own class roster',
                 ], 403);
             }
+        } elseif (! $this->teacherCanAccessClass($request, $id)) {
+            return response()->json([
+                'message' => 'You are not authorized to view this class roster',
+            ], 403);
         }
 
         $students = Student::with('class')->where('classId', $id)->get();
@@ -122,13 +129,17 @@ class StudentController extends Controller
             ], 404);
         }
 
-        if (! $this->canViewStudent($request, $student)) {
+        if (! $this->teacherCanAccessStudent($request, $student)) {
             return response()->json(['message' => "Not authorized to view this student's subjects"], 403);
         }
 
-        $subjects = Subject::where('classId', $student->classId)
-            ->with('teacher')
-            ->get();
+        $subjectsQuery = Subject::where('classId', $student->classId);
+
+        if ($this->isTeacherContext($request)) {
+            $subjectsQuery->where('teacherId', $this->academicTeacher($request)?->id ?? 0);
+        }
+
+        $subjects = $subjectsQuery->with('teacher')->get();
 
         return response()->json([
             'message' => 'Student subjects retrieved successfully',
@@ -229,16 +240,5 @@ class StudentController extends Controller
         return response()->json([
             'message' => 'Student deleted successfully',
         ]);
-    }
-
-    private function canViewStudent(Request $request, Student $student): bool
-    {
-        if ($request->user()?->role !== 'student') {
-            return true;
-        }
-
-        $own = Student::where('user_id', $request->user()->id)->first();
-
-        return $own !== null && $own->id === $student->id;
     }
 }

@@ -2,17 +2,17 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\Concerns\ResolvesAttendanceTeacher;
 use App\Models\Attendance;
-use App\Models\classes;
 use App\Models\Student;
-use App\Models\Subject;
-use App\Models\Teacher;
 use App\Rules\TenantExists;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 class AttendanceController extends Controller
 {
+    use ResolvesAttendanceTeacher;
+
     public function markAttendance(Request $request): JsonResponse
     {
         $validated = $request->validate([
@@ -28,14 +28,17 @@ class AttendanceController extends Controller
             return response()->json(['message' => 'Not authorized to mark attendance for this class'], 403);
         }
 
-        $teacherId = $request->user()->id;
-
-        $teacher = Teacher::where('user_id', $teacherId)->first();
+        $teacher = $this->teacherIdentity($request);
 
         $studentIds = array_map(
             static fn (array $item): int => (int) $item['student_id'],
             $validated['attendances'],
         );
+
+        if ($this->isTeacherContext($request)
+            && ! $this->studentsBelongToClass($studentIds, (int) $validated['class_id'])) {
+            return response()->json(['message' => 'One or more students do not belong to this class'], 403);
+        }
 
         $existing = Attendance::whereIn('student_id', $studentIds)
             ->where('date', $validated['date'])
@@ -113,10 +116,16 @@ class AttendanceController extends Controller
             return response()->json(['message' => 'Not authorized to view this student\'s attendance'], 403);
         }
 
-        $attendance = Attendance::where('student_id', $id)
+        $query = Attendance::where('student_id', $id)
             ->with('class')
-            ->orderBy('date', 'desc')
-            ->get();
+            ->orderBy('date', 'desc');
+
+        if ($this->isTeacherContext($request)) {
+            $teacher = $this->teacherForAttendance($request);
+            $query->whereIn('class_id', $teacher?->authorizedClassIds() ?? collect());
+        }
+
+        $attendance = $query->get();
 
         $total = $attendance->count();
         $present = $attendance->where('status', 'present')->count();
@@ -164,52 +173,55 @@ class AttendanceController extends Controller
         ], 200);
     }
 
+    private function studentsBelongToClass(array $studentIds, int $classId): bool
+    {
+        $uniqueIds = array_values(array_unique($studentIds));
+
+        $matched = Student::whereIn('id', $uniqueIds)
+            ->where('classId', $classId)
+            ->count();
+
+        return $matched === count($uniqueIds);
+    }
+
     private function teacherCanMarkClass(Request $request, int $classId): bool
     {
-        if ($request->user()?->role !== 'teacher') {
+        if (! $this->isTeacherContext($request)) {
             return true;
         }
 
-        $teacher = Teacher::where('user_id', $request->user()->id)->first();
+        $teacher = $this->teacherForAttendance($request);
 
-        if ($teacher === null) {
-            return false;
-        }
-
-        $isClassTeacher = classes::where('id', $classId)
-            ->where('class_teacher', $teacher->id)
-            ->exists();
-
-        $teachesSubject = Subject::where('classId', $classId)
-            ->where('teacherId', $teacher->id)
-            ->exists();
-
-        return $isClassTeacher || $teachesSubject;
+        return $teacher !== null && $teacher->authorizedClassIds()->contains($classId);
     }
 
     private function teacherCanUpdateRecord(Request $request, Attendance $record): bool
     {
-        if ($request->user()?->role !== 'teacher') {
+        if (! $this->isTeacherContext($request)) {
             return true;
         }
 
-        $teacher = Teacher::where('user_id', $request->user()->id)->first();
+        $teacher = $this->teacherForAttendance($request);
 
-        if ($teacher === null) {
-            return false;
-        }
-
-        return $this->teacherCanMarkClass($request, $record->class_id) && $record->marked_by === $teacher->id;
+        return $teacher !== null
+            && $teacher->authorizedClassIds()->contains((int) $record->class_id)
+            && (int) $record->marked_by === (int) $teacher->id;
     }
 
     private function canViewStudent(Request $request, Student $student): bool
     {
-        if ($request->user()?->role !== 'student') {
-            return true;
+        if ($request->user()?->role === 'student') {
+            $own = Student::where('user_id', $request->user()->id)->first();
+
+            return $own !== null && $own->id === $student->id;
         }
 
-        $own = Student::where('user_id', $request->user()->id)->first();
+        if ($this->isTeacherContext($request)) {
+            $teacher = $this->teacherForAttendance($request);
 
-        return $own !== null && $own->id === $student->id;
+            return $teacher !== null && $teacher->authorizedClassIds()->contains((int) $student->classId);
+        }
+
+        return true;
     }
 }

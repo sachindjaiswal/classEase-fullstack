@@ -7,6 +7,19 @@ export const getTeacher = (id: number) => api.get<Teacher>(`/teachers/${id}`);
 
 export const getTeacherMe = () => api.get<Teacher>('/teacher/me');
 
+export type TeacherProfileInput = Pick<
+  Teacher,
+  | 'first_name'
+  | 'middle_name'
+  | 'surname'
+  | 'contact'
+  | 'designation'
+  | 'monthly_salary'
+>;
+
+export const linkTeacherMe = (payload: TeacherProfileInput) =>
+  api.post<{ message: string; teacher: Teacher }>('/teachers/me', payload);
+
 export const createTeacher = (payload: TeacherInput) =>
   api.post<{ message: string; teacher: Teacher }>('/teachers', payload);
 

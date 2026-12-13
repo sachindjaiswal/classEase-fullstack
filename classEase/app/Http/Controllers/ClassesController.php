@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\Concerns\ResolvesAcademicTeacher;
 use App\Http\Resources\ClassesResource;
 use App\Models\classes;
 use App\Rules\TenantExists;
@@ -11,10 +12,18 @@ use Inertia\Inertia;
 
 class ClassesController extends Controller
 {
+    use ResolvesAcademicTeacher;
+
     // GET classes
-    public function getAllClasses(): JsonResponse
+    public function getAllClasses(Request $request): JsonResponse
     {
-        $classes = classes::with('teacher')->get();
+        $query = classes::with('teacher');
+
+        if ($this->isTeacherContext($request)) {
+            $query->whereIn('id', $this->academicTeacher($request)?->authorizedClassIds() ?? []);
+        }
+
+        $classes = $query->get();
 
         return response()->json([
             'message' => 'Classes retrieved successfully',
@@ -26,7 +35,7 @@ class ClassesController extends Controller
     }
 
     // GET /classes/{id}
-    public function getClass(int $id): JsonResponse
+    public function getClass(Request $request, int $id): JsonResponse
     {
         $class = classes::with('teacher')->find($id);
 
@@ -34,6 +43,12 @@ class ClassesController extends Controller
             return response()->json([
                 'message' => 'Class not found',
             ], 404);
+        }
+
+        if (! $this->teacherCanAccessClass($request, $id)) {
+            return response()->json([
+                'message' => 'You are not authorized to view this class',
+            ], 403);
         }
 
         return response()->json([

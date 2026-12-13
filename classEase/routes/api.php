@@ -33,7 +33,7 @@ Route::get('/tenants', [TenantController::class, 'signupList']);
 // Protected Routes
 // ====================
 
-Route::middleware(['auth:sanctum', 'resolve-tenant'])->group(function () {
+Route::middleware(['auth:sanctum', 'resolve-tenant', 'acting-context'])->group(function () {
 
     // Authentication — all roles
     Route::get('/me', [AuthController::class, 'me']);
@@ -74,6 +74,7 @@ Route::middleware(['auth:sanctum', 'resolve-tenant'])->group(function () {
         Route::delete('/student/{id}', [StudentController::class, 'deleteStudent']);
 
         // Teachers
+        Route::post('/teachers/me', [TeacherController::class, 'linkTeacherMe']);
         Route::post('/teachers', [TeacherController::class, 'createTeacher']);
         Route::get('/teachers', [TeacherController::class, 'getAllTeachers']);
         Route::put('/teachers/{id}', [TeacherController::class, 'updateTeacher']);

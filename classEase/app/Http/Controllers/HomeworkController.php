@@ -2,26 +2,16 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\Concerns\ResolvesAcademicTeacher;
 use App\Models\Homework;
 use App\Models\Student;
-use App\Models\Subject;
-use App\Models\Teacher;
 use App\Rules\TenantExists;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 class HomeworkController extends Controller
 {
-    private function canManageSubject(?Teacher $teacher, Request $request, int $subjectId): bool
-    {
-        if ($request->user()->role === 'admin') {
-            return true;
-        }
-
-        $subject = Subject::find($subjectId);
-
-        return $teacher !== null && $subject !== null && $subject->teacherId === $teacher->id;
-    }
+    use ResolvesAcademicTeacher;
 
     public function createHomework(Request $request): JsonResponse
     {
@@ -34,11 +24,15 @@ class HomeworkController extends Controller
             'due_date' => 'required|date|after_or_equal:assigned_date',
         ]);
 
-        $teacher = Teacher::where('user_id', $request->user()->id)->first();
-
-        if (! $this->canManageSubject($teacher, $request, $validated['subject_id'])) {
+        if (! $this->teacherCanManageHomeworkState(
+            $request,
+            (int) $validated['subject_id'],
+            (int) $validated['class_id']
+        )) {
             return response()->json(['message' => 'You can only assign homework for your own subjects'], 403);
         }
+
+        $teacher = $this->academicTeacher($request);
 
         $homework = Homework::create([
             ...$validated,
@@ -51,25 +45,38 @@ class HomeworkController extends Controller
         ], 201);
     }
 
-    public function getHomeworkByClass(int $classId): JsonResponse
+    public function getHomeworkByClass(Request $request, int $classId): JsonResponse
     {
-        $homeworks = Homework::where('class_id', $classId)
+        if (! $this->userCanAccessClass($request, $classId)) {
+            return response()->json(['message' => 'Not authorized to view this class homework'], 403);
+        }
+
+        $query = Homework::where('class_id', $classId)
             ->with(['subject', 'teacher'])
-            ->orderBy('due_date', 'desc')
-            ->get();
+            ->orderBy('due_date', 'desc');
+
+        if ($this->isTeacherContext($request)) {
+            $query->whereIn('subject_id', $this->teacherSubjectIds($request, $classId));
+        } elseif ($request->user()?->role === 'student') {
+            $query->whereHas('subject', fn ($subject) => $subject->where('classId', $classId));
+        }
 
         return response()->json([
             'message' => 'Homework retrieved successfully',
-            'homeworks' => $homeworks,
+            'homeworks' => $query->get(),
         ], 200);
     }
 
-    public function getHomework(int $id): JsonResponse
+    public function getHomework(Request $request, int $id): JsonResponse
     {
         $homework = Homework::with(['class', 'subject', 'teacher'])->find($id);
 
         if (! $homework) {
             return response()->json(['message' => 'Homework not found'], 404);
+        }
+
+        if (! $this->userCanAccessHomework($request, $homework)) {
+            return response()->json(['message' => 'Not authorized to view this homework'], 403);
         }
 
         return response()->json([
@@ -86,10 +93,13 @@ class HomeworkController extends Controller
             return response()->json(['message' => 'Homework not found'], 404);
         }
 
-        $teacher = Teacher::where('user_id', $request->user()->id)->first();
+        $teacher = $this->academicTeacher($request);
 
-        if ($request->user()->role !== 'admin' && $homework->assigned_by !== $teacher?->id) {
-            return response()->json(['message' => 'You can only update homework you assigned'], 403);
+        if ($this->isTeacherContext($request)) {
+            if ((int) $homework->assigned_by !== (int) $teacher?->id
+                || ! $this->teacherCanAccessHomework($request, $homework)) {
+                return response()->json(['message' => 'You can only update homework you assigned'], 403);
+            }
         }
 
         $validated = $request->validate([
@@ -101,7 +111,11 @@ class HomeworkController extends Controller
             'due_date' => 'sometimes|date',
         ]);
 
-        if (isset($validated['subject_id']) && ! $this->canManageSubject($teacher, $request, $validated['subject_id'])) {
+        if ($this->isTeacherContext($request) && ! $this->teacherCanManageHomeworkState(
+            $request,
+            (int) ($validated['subject_id'] ?? $homework->subject_id),
+            (int) ($validated['class_id'] ?? $homework->class_id)
+        )) {
             return response()->json(['message' => 'You can only update homework for your own subjects'], 403);
         }
 
@@ -121,10 +135,13 @@ class HomeworkController extends Controller
             return response()->json(['message' => 'Homework not found'], 404);
         }
 
-        $teacher = Teacher::where('user_id', $request->user()->id)->first();
+        if ($this->isTeacherContext($request)) {
+            $teacher = $this->academicTeacher($request);
 
-        if ($request->user()->role !== 'admin' && $homework->assigned_by !== $teacher?->id) {
-            return response()->json(['message' => 'You can only delete homework you assigned'], 403);
+            if ((int) $homework->assigned_by !== (int) $teacher?->id
+                || ! $this->teacherCanAccessHomework($request, $homework)) {
+                return response()->json(['message' => 'You can only delete homework you assigned'], 403);
+            }
         }
 
         $homework->delete();
@@ -142,29 +159,23 @@ class HomeworkController extends Controller
             return response()->json(['message' => 'Student not found'], 404);
         }
 
-        if (! $this->canViewStudent($request, $student)) {
+        if (! $this->teacherCanAccessStudent($request, $student)) {
             return response()->json(['message' => "Not authorized to view this student's homework"], 403);
         }
 
-        $homeworks = Homework::where('class_id', $student->classId)
+        $query = Homework::where('class_id', $student->classId)
             ->with(['subject', 'teacher'])
-            ->orderBy('due_date', 'desc')
-            ->get();
+            ->orderBy('due_date', 'desc');
+
+        if ($this->isTeacherContext($request)) {
+            $query->whereIn('subject_id', $this->teacherSubjectIds($request, (int) $student->classId));
+        } elseif ($request->user()?->role === 'student') {
+            $query->whereHas('subject', fn ($subject) => $subject->where('classId', $student->classId));
+        }
 
         return response()->json([
             'message' => 'Homework retrieved successfully',
-            'homeworks' => $homeworks,
+            'homeworks' => $query->get(),
         ], 200);
-    }
-
-    private function canViewStudent(Request $request, Student $student): bool
-    {
-        if ($request->user()?->role !== 'student') {
-            return true;
-        }
-
-        $own = Student::where('user_id', $request->user()->id)->first();
-
-        return $own !== null && $own->id === $student->id;
     }
 }

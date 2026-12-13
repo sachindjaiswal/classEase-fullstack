@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\Concerns\ResolvesAcademicTeacher;
 use App\Models\classes;
 use App\Models\Subject;
 use App\Models\Teacher;
@@ -16,6 +17,8 @@ use Illuminate\Validation\ValidationException;
 
 class TimetableController extends Controller
 {
+    use ResolvesAcademicTeacher;
+
     public const DAYS = [
         'Monday',
         'Tuesday',
@@ -26,9 +29,7 @@ class TimetableController extends Controller
 
     public function saveTimetable(Request $request): JsonResponse
     {
-        $user = $request->user();
-
-        if ($user->role === 'teacher') {
+        if ($this->isTeacherContext($request)) {
             return response()->json([
                 'message' => 'Teachers have read-only timetable access.',
             ], 403);
@@ -162,24 +163,10 @@ class TimetableController extends Controller
 
     public function getTimetableByClass(Request $request, int $classId): JsonResponse
     {
-        $user = $request->user();
-
-        if ($user->role === 'teacher') {
-            $teacher = $user->teacher;
-
-            if (! $teacher || ! $teacher->authorizedClassIds()->contains((int) $classId)) {
-                return response()->json([
-                    'message' => 'You are not authorized to view this class timetable.',
-                ], 403);
-            }
-        } elseif ($user->role === 'student') {
-            $ownClassId = $user->student?->classId;
-
-            if ($ownClassId === null || (int) $classId !== (int) $ownClassId) {
-                return response()->json([
-                    'message' => 'You are not authorized to view this class timetable.',
-                ], 403);
-            }
+        if (! $this->userCanAccessClass($request, $classId)) {
+            return response()->json([
+                'message' => 'You are not authorized to view this class timetable.',
+            ], 403);
         }
 
         if (! classes::find($classId)) {
@@ -194,22 +181,17 @@ class TimetableController extends Controller
 
     public function getTimetableByTeacher(Request $request, int $teacherId): JsonResponse
     {
-        $user = $request->user();
-
-        if ($user->role === 'student') {
+        if ($request->user()?->role === 'student') {
             return response()->json([
                 'message' => 'You are not authorized to view teacher timetables.',
             ], 403);
         }
 
-        if ($user->role === 'teacher') {
-            $ownTeacherId = $user->teacher?->id;
-
-            if ($ownTeacherId === null || (int) $teacherId !== (int) $ownTeacherId) {
-                return response()->json([
-                    'message' => 'You are not authorized to view this teacher timetable.',
-                ], 403);
-            }
+        if ($this->isTeacherContext($request)
+            && (int) ($this->academicTeacher($request)?->id ?? 0) !== $teacherId) {
+            return response()->json([
+                'message' => 'You are not authorized to view this teacher timetable.',
+            ], 403);
         }
 
         if (! Teacher::find($teacherId)) {
@@ -230,9 +212,7 @@ class TimetableController extends Controller
 
     public function updateTimetable(Request $request, int $id): JsonResponse
     {
-        $user = $request->user();
-
-        if ($user->role === 'teacher') {
+        if ($this->isTeacherContext($request)) {
             return response()->json([
                 'message' => 'Teachers have read-only timetable access.',
             ], 403);
@@ -302,9 +282,7 @@ class TimetableController extends Controller
 
     public function deleteTimetable(Request $request, int $id): JsonResponse
     {
-        $user = $request->user();
-
-        if ($user->role === 'teacher') {
+        if ($this->isTeacherContext($request)) {
             return response()->json([
                 'message' => 'Teachers have read-only timetable access.',
             ], 403);

@@ -2,16 +2,18 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\Concerns\ResolvesAttendanceTeacher;
 use App\Models\Attendance;
 use App\Models\AttendanceCorrection;
 use App\Models\Student;
-use App\Models\Teacher;
 use App\Rules\TenantExists;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 class AttendanceCorrectionController extends Controller
 {
+    use ResolvesAttendanceTeacher;
+
     private const STATUSES = ['present', 'absent', 'late'];
 
     public function store(Request $request): JsonResponse
@@ -93,15 +95,17 @@ class AttendanceCorrectionController extends Controller
             'handler:id,name',
         ]);
 
-        if ($request->user()?->role === 'teacher') {
-            $teacher = Teacher::where('user_id', $request->user()->id)->first();
+        if ($this->isTeacherContext($request)) {
+            $teacher = $this->teacherForAttendance($request);
 
             if (! $teacher) {
                 return response()->json(['message' => 'No teacher profile linked to this account'], 404);
             }
 
-            $query->whereHas('attendance', function ($attendanceQuery) use ($teacher) {
-                $attendanceQuery->where('marked_by', $teacher->id);
+            $classIds = $teacher->authorizedClassIds();
+
+            $query->whereHas('attendance', function ($attendanceQuery) use ($teacher, $classIds) {
+                $attendanceQuery->where('marked_by', $teacher->id)->whereIn('class_id', $classIds);
             });
         }
 
@@ -131,16 +135,16 @@ class AttendanceCorrectionController extends Controller
             return response()->json(['message' => 'Attendance appeal not found'], 404);
         }
 
-        if ($correction->status !== 'pending') {
-            return response()->json(['message' => 'Attendance appeal has already been handled'], 400);
-        }
-
         if ($correction->attendance === null) {
             return response()->json(['message' => 'Attendance record not found'], 404);
         }
 
-        if ($request->user()?->role === 'teacher' && ! $this->teacherCanHandle($request, $correction)) {
+        if ($this->isTeacherContext($request) && ! $this->teacherCanHandle($request, $correction)) {
             return response()->json(['message' => 'Not authorized to handle this attendance appeal'], 403);
+        }
+
+        if ($correction->status !== 'pending') {
+            return response()->json(['message' => 'Attendance appeal has already been handled'], 400);
         }
 
         $validated = $request->validate([
@@ -172,8 +176,12 @@ class AttendanceCorrectionController extends Controller
 
     private function teacherCanHandle(Request $request, AttendanceCorrection $correction): bool
     {
-        $teacher = Teacher::where('user_id', $request->user()?->id)->first();
+        $teacher = $this->teacherForAttendance($request);
+        $attendance = $correction->attendance;
 
-        return $teacher !== null && $correction->attendance?->marked_by === $teacher->id;
+        return $teacher !== null
+            && $attendance !== null
+            && $teacher->authorizedClassIds()->contains((int) $attendance->class_id)
+            && (int) $attendance->marked_by === (int) $teacher->id;
     }
 }
